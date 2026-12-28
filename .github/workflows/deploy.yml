@@ -67,6 +67,12 @@ jobs:
             if [ "$i" = 6 ]; then echo "::error::parkering.strandudden.app svarar inte efter utrullningen"; exit 1; fi
             sleep 10
           done
-          curl -sI https://parkering.strandudden.app/ | grep -qi '^content-security-policy:' \
-            || { echo "::error::Säkerhetsheaders saknas på sajten"; exit 1; }
-          echo "Säkerhetsheaders finns"
+          # Nya headers kan ta en stund att nå ut (cachade svar), så försök några gånger.
+          for i in 1 2 3 4 5 6; do
+            if curl -sI "https://parkering.strandudden.app/?v=$GITHUB_SHA-$i" | grep -qi '^content-security-policy:'; then
+              echo "Säkerhetsheaders finns"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Säkerhetsheaders saknas på sajten"
+          exit 1
