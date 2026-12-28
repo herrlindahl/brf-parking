@@ -1,0 +1,62 @@
+name: Deploy
+
+# Varje push till master kontrolleras och rullas ut till parkering.strandudden.app.
+# Kan också startas för hand under Actions → Deploy → Run workflow.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Aldrig två utrullningar samtidigt, och avbryt aldrig en halvvägs (databasmigreringar).
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Rulla ut till parkering.strandudden.app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://parkering.strandudden.app
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      WRANGLER_HIDE_BANNER: 'true'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci
+
+      - name: Typkontroll
+        run: npm run typecheck
+
+      - name: Färgkontrast (WCAG AAA)
+        run: npm run test:contrast
+
+      - name: Kontrollera klientens JavaScript
+        run: node --check public/app.js
+
+      - name: Databasmigreringar (D1)
+        run: npm run db:migrate:remote
+
+      - name: Deploy Worker
+        run: npm run deploy
+
+      - name: Kontrollera att sajten svarar
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS https://parkering.strandudden.app/api/setup > /dev/null; then echo "Sajten svarar"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::parkering.strandudden.app svarar inte efter utrullningen"
+          exit 1

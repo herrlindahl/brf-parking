@@ -56,9 +56,18 @@ Efter det går det inte att köra installationen igen.
 
 ## Uppdatera
 
+**Automatiskt:** varje push till `master` rullas ut av GitHub Actions (`.github/workflows/deploy.yml`):
+typkontroll, kontrasttest, D1-migreringar, `wrangler deploy` och en kontroll att sajten svarar.
+Två utrullningar körs aldrig samtidigt. Workflowen kan också startas för hand under Actions → Deploy.
+
+GitHub-secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`.
+Worker-secrets (sätts en gång med `npx wrangler secret put <NAMN>`): `SETUP_TOKEN`, `RESEND_API_KEY`.
+
+**För hand** (kräver Cloudflare-nycklarna i `.env` eller `npx wrangler login`):
+
 ```sh
-npm run deploy                 # ny kod
 npm run db:migrate:remote      # om nya filer lagts i migrations/
+npm run deploy
 ```
 
 ## Lokal utveckling
