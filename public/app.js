@@ -249,7 +249,7 @@ async function viewSetup() {
       <h2>Skapa första administratören</h2>
       <p class="muted small">Installationskoden är den hemlighet (SETUP_TOKEN) som sattes vid driftsättningen.</p>
       ${field('Installationskod', 'token', { type: 'password', required: true })}
-      ${field('Namn', 'name', { required: true, attrs: 'autocomplete="name"' })}
+      ${field('Namn', 'name', { required: true, attrs: 'autocomplete="name" maxlength="60"' })}
       ${field('E-post', 'email', { type: 'email', required: true, attrs: 'autocomplete="username"' })}
       ${field('Telefon', 'phone', { type: 'tel', attrs: 'autocomplete="tel"' })}
       ${field('Lösenord', 'password', { type: 'password', required: true, attrs: 'minlength="8" autocomplete="new-password"', hint: 'Minst 8 tecken' })}
@@ -260,7 +260,7 @@ async function viewSetup() {
 async function viewInvite(token) {
   let info;
   try {
-    info = await api(`/invite/${encodeURIComponent(token)}`, { redirectOn401: false });
+    info = await api('/invite/check', { method: 'POST', body: { token }, redirectOn401: false });
   } catch (e) {
     return authLayout(`<div class="card"><p>${esc(e.message)}</p><a class="btn block" href="#/login">Till inloggningen</a></div>`);
   }
@@ -454,7 +454,7 @@ async function viewProfile() {
     </section>
     <form data-form="profile" class="card stack" aria-labelledby="contact-title">
       <h2 id="contact-title">Namn och telefon</h2>
-      ${field('Namn', 'name', { value: user.name, required: true, attrs: 'autocomplete="name"' })}
+      ${field('Namn', 'name', { value: user.name, required: true, attrs: 'autocomplete="name" maxlength="60"' })}
       ${field('Telefon', 'phone', { type: 'tel', value: user.phone ?? '', attrs: 'autocomplete="tel"', hint: 'Visas för grannar som bokar din plats eller vars plats du bokar.' })}
       <button type="submit" class="btn primary block">Spara</button>
     </form>
@@ -564,8 +564,8 @@ function inviteBox() {
   return `<section class="card highlight">
     <h2>Länk till ${esc(lastInvite.name)}</h2>
     ${status}
-    <p class="small muted">Länken gäller i 14 dagar och kan bara användas en gång. En ny länk gör den gamla ogiltig.</p>
-    <input class="copy" readonly value="${esc(lastInvite.url)}" aria-label="Inbjudningslänk" onclick="this.select()">
+    <p class="small muted">Länken gäller i ${lastInvite.hours >= 48 ? `${Math.round(lastInvite.hours / 24)} dagar` : `${lastInvite.hours} timmar`} och kan bara användas en gång. En ny länk gör den gamla ogiltig.</p>
+    <input class="copy" readonly value="${esc(lastInvite.url)}" aria-label="Inbjudningslänk" data-action="selectAll">
     <div class="row-between">
       <button class="btn primary" data-action="shareInvite">${navigator.share ? 'Dela' : 'Kopiera'}</button>
       <button class="link" data-action="closeInvite">Stäng</button>
@@ -582,7 +582,7 @@ async function viewAdminUsers() {
     <details class="card expand" ${users.length > 1 ? '' : 'open'}>
       <summary><h2>Lägg till medlem</h2></summary>
       <form data-form="addUser" class="stack">
-        ${field('Namn', 'name', { required: true })}
+        ${field('Namn', 'name', { required: true, attrs: 'maxlength="60"' })}
         ${field('E-post', 'email', { type: 'email', required: true })}
         <div class="two">
           ${field('Telefon', 'phone', { type: 'tel' })}
@@ -612,7 +612,7 @@ async function viewAdminUsers() {
           </summary>
           <form data-form="editUser" class="stack">
             <input type="hidden" name="id" value="${u.id}">
-            ${field('Namn', 'name', { value: u.name, required: true })}
+            ${field('Namn', 'name', { value: u.name, required: true, attrs: 'maxlength="60"' })}
             ${field('E-post', 'email', { type: 'email', value: u.email, required: true })}
             <div class="two">
               ${field('Telefon', 'phone', { type: 'tel', value: u.phone ?? '' })}
@@ -709,7 +709,7 @@ const forms = {
   },
   async invite(d) {
     if (d.password !== d.password2) throw new Error('Lösenorden matchar inte');
-    await api(`/invite/${encodeURIComponent(d.token)}`, { method: 'POST', body: { password: d.password } });
+    await api('/invite', { method: 'POST', body: { token: d.token, password: d.password } });
     toast('Klart! Du är inloggad.');
     go('#/');
     return false;
@@ -743,7 +743,7 @@ const forms = {
   async addUser(d) {
     const wantedEmail = d.send_invite === 'on';
     const r = await api('/admin/users', { method: 'POST', body: { ...d, queue: d.queue === 'on', send_invite: wantedEmail } });
-    lastInvite = { name: d.name, url: r.inviteUrl, emailed: r.emailed, wantedEmail, email: r.email };
+    lastInvite = { name: d.name, url: r.inviteUrl, emailed: r.emailed, wantedEmail, email: r.email, hours: r.hours };
     toast(r.emailed ? 'Medlemmen är skapad och inbjudan mejlad' : 'Medlemmen är skapad');
     window.scrollTo(0, 0);
   },
@@ -762,6 +762,14 @@ const forms = {
 };
 
 const actions = {
+  selectAll(_, el) {
+    el.select();
+    return false;
+  },
+  reload() {
+    location.reload();
+    return false;
+  },
   skip() {
     document.getElementById('main')?.focus();
     return false;
@@ -791,7 +799,7 @@ const actions = {
   async invite({ id, name, send }) {
     const wantedEmail = send === '1';
     const r = await api(`/admin/users/${id}/invite`, { method: 'POST', body: { send: wantedEmail } });
-    lastInvite = { name, url: r.inviteUrl, emailed: r.emailed, wantedEmail, email: r.email };
+    lastInvite = { name, url: r.inviteUrl, emailed: r.emailed, wantedEmail, email: r.email, hours: r.hours };
     if (r.emailed) toast(`Mejl skickat till ${r.email}`);
     window.scrollTo(0, 0);
   },
@@ -947,7 +955,7 @@ async function route() {
     document.title = `${root.querySelector('h1')?.textContent?.trim() || 'Parkering'} · Parkering Strandudden`;
   } catch (err) {
     if (err.status === 401) return;
-    root.innerHTML = `<main class="auth"><div class="card" role="alert"><p>${esc(err.message)}</p><button class="btn block" onclick="location.reload()">Försök igen</button></div></main>`;
+    root.innerHTML = `<main class="auth"><div class="card" role="alert"><p>${esc(err.message)}</p><button class="btn block" data-action="reload">Försök igen</button></div></main>`;
   }
 }
 

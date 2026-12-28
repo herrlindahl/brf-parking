@@ -6,7 +6,18 @@ import { sendMail, fmtRange, type Mail } from './mail';
 // Typer
 // ---------------------------------------------------------------------------
 
-type Bindings = { DB: D1Database; SETUP_TOKEN?: string; RESEND_API_KEY?: string; MAIL_FROM?: string };
+type Bindings = {
+  DB: D1Database;
+  /** Appens fasta adress, används i alla länkar i mejl (aldrig från request-headers). */
+  APP_ORIGIN?: string;
+  SETUP_TOKEN?: string;
+  RESEND_API_KEY?: string;
+  MAIL_FROM?: string;
+  /** Hastighetsbegränsning (Workers Rate Limiting). */
+  LOGIN_LIMIT?: RateLimit;
+  MAIL_LIMIT?: RateLimit;
+  ACTION_LIMIT?: RateLimit;
+};
 type Role = 'admin' | 'member';
 const TEXT_SIZES = ['normal', 'large', 'xlarge'] as const;
 const THEMES = ['system', 'light', 'dark', 'high_contrast'] as const;
@@ -23,7 +34,7 @@ type User = {
   theme: (typeof THEMES)[number];
   density: (typeof DENSITIES)[number];
 };
-type AppEnv = { Bindings: Bindings; Variables: { user: User } };
+type AppEnv = { Bindings: Bindings; Variables: { user: User; sessionId: string } };
 type C = Context<AppEnv>;
 
 class HttpError extends Error {
@@ -35,11 +46,16 @@ const fail = (status: number, message: string): never => {
   throw new HttpError(status, message);
 };
 
-const SESSION_COOKIE = 'session';
+// __Host-prefixet kräver Secure, Path=/ och ingen Domain – cookien kan inte sättas av andra subdomäner.
+const SESSION_COOKIE = '__Host-session';
 const SESSION_DAYS = 90;
-const INVITE_HOURS = 14 * 24;
-const RESET_HOURS = 2;
-const RESET_COOLDOWN_MIN = 5;
+const INVITE_HOURS = 14 * 24; // inbjudan till nytt konto
+const ADMIN_RESET_HOURS = 24; // länk för nytt lösenord som admin skickar
+const RESET_HOURS = 2; // "Glömt lösenordet?"
+const RESET_COOLDOWN_MIN = 15;
+const MAX_FAILED_LOGINS = 10;
+const LOCKOUT_MIN = 15;
+const MAX_UPCOMING_BOOKINGS = 5;
 const PBKDF2_ITER = 100_000; // max som Workers tillåter
 const MAX_OFFER_HOURS = 366 * 24;
 
@@ -85,6 +101,10 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
   for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
   return diff === 0;
 }
+
+/** Hash att jämföra mot när kontot saknas, så att svarstiden inte avslöjar vilka adresser som finns. */
+let dummyHash: Promise<string> | null = null;
+const getDummyHash = () => (dummyHash ??= hashPassword(randomToken()));
 
 // ---------------------------------------------------------------------------
 // Datum (svensk tid)
@@ -188,6 +208,14 @@ function vId(v: unknown, field = 'id'): number {
 
 const vFlag = (v: unknown): 0 | 1 => (v === true || v === 'on' || v === 1 || v === '1' ? 1 : 0);
 
+function vName(v: unknown): string {
+  const s = reqStr(v, 'Namn', 60).replace(/\s+/g, ' ');
+  if (/[\u0000-\u001f<>]|:\/\/|www\.|@|\.(se|com|nu|net|org|io|app)\b/i.test(s)) {
+    fail(400, 'Namnet får inte innehålla länkar, e-postadresser eller specialtecken');
+  }
+  return s;
+}
+
 function vRole(v: unknown): Role {
   return v === 'admin' ? 'admin' : 'member';
 }
@@ -214,7 +242,7 @@ async function createSession(c: C, userId: number) {
   await run(c, 'INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)', await sha256(token), userId, expires);
   setCookie(c, SESSION_COOKIE, token, {
     httpOnly: true,
-    secure: new URL(c.req.url).protocol === 'https:',
+    secure: true, // även lokalt: webbläsare godtar Secure-cookies på http://localhost
     sameSite: 'Lax',
     path: '/',
     maxAge: SESSION_DAYS * 86_400,
@@ -224,17 +252,19 @@ async function createSession(c: C, userId: number) {
 const auth = async (c: C, next: Next) => {
   const token = getCookie(c, SESSION_COOKIE);
   if (!token) return fail(401, 'Du är inte inloggad');
+  const sessionId = await sha256(token);
   const user = await first<User>(
     c,
     `SELECT u.id, u.name, u.email, u.phone, u.apartment, u.role,
             u.text_size AS textSize, u.theme, u.density
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.id = ? AND s.expires_at > ?`,
-    await sha256(token),
+    sessionId,
     nowIso(),
   );
   if (!user) return fail(401, 'Du är inte inloggad');
   c.set('user', user);
+  c.set('sessionId', sessionId);
   await next();
 };
 
@@ -243,22 +273,52 @@ const adminOnly = async (c: C, next: Next) => {
   await next();
 };
 
-// Enkel CSRF-spärr: muterande anrop måste vara JSON (kräver CORS-preflight från andra sajter).
-const requireJson = async (c: C, next: Next) => {
+/**
+ * CSRF-skydd för alla API-anrop som ändrar något:
+ * - exakt `Content-Type: application/json` (kräver CORS-preflight från andra sajter), och
+ * - om webbläsaren skickar Origin måste den vara appens egen.
+ * Lägger också på säkerhetsheaders och förbjuder cachning av API-svar.
+ */
+const apiGuard = async (c: C, next: Next) => {
   if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
-    const ct = c.req.header('content-type') ?? '';
-    if (!ct.includes('application/json')) fail(415, 'Förväntade JSON');
+    const ct = (c.req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (ct !== 'application/json') fail(415, 'Förväntade JSON');
+    const origin = c.req.header('origin');
+    if (origin) {
+      let host = '';
+      try {
+        host = new URL(origin).host;
+      } catch {
+        // ogiltig Origin → host förblir tom och avvisas
+      }
+      if (host !== new URL(c.req.url).host) fail(403, 'Otillåten avsändare');
+    }
   }
   await next();
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Referrer-Policy', 'no-referrer');
+  c.header('X-Frame-Options', 'DENY');
 };
 
-const appOrigin = (c: C) => c.req.header('origin') || new URL(c.req.url).origin;
+/** Appens fasta adress för länkar i mejl. Hämtas aldrig från request-headers (kan förfalskas). */
+const appOrigin = (c: C) => c.env.APP_ORIGIN || new URL(c.req.url).origin;
+
+const clientIp = (c: C) => c.req.header('cf-connecting-ip') ?? 'okänd';
+
+/** Hastighetsbegränsning; saknas bindningen (t.ex. i tester) släpps anropet igenom. */
+async function rateLimit(limiter: RateLimit | undefined, key: string, message: string) {
+  if (!limiter) return;
+  const { success } = await limiter.limit({ key });
+  if (!success) fail(429, message);
+}
 
 /** Ny engångslänk för att välja lösenord (inbjudan eller återställning). */
 async function newInvite(c: C, userId: number, hours = INVITE_HOURS): Promise<string> {
   const token = randomToken();
   const expires = new Date(Date.now() + hours * 3_600_000).toISOString();
   await run(c, 'UPDATE users SET invite_hash = ?, invite_expires = ? WHERE id = ?', await sha256(token), expires, userId);
+  // Token ligger efter # och skickas därför aldrig till servern i URL:en (syns inte i loggar).
   return `${appOrigin(c)}/#/invite/${token}`;
 }
 
@@ -299,7 +359,7 @@ function inviteMail(u: { name: string; email: string }, url: string, active: boo
 
 const app = new Hono<AppEnv>();
 
-app.use('/api/*', requireJson);
+app.use('/api/*', apiGuard);
 app.use('/api/admin/*', auth, adminOnly);
 
 app.onError((err, c) => {
@@ -318,8 +378,9 @@ app.get('/api/setup', async (c) => {
 
 app.post('/api/setup', async (c) => {
   const b = await readBody(c);
+  await rateLimit(c.env.LOGIN_LIMIT, `setup:${clientIp(c)}`, 'För många försök. Vänta en minut.');
   if (!c.env.SETUP_TOKEN || b.token !== c.env.SETUP_TOKEN) fail(403, 'Fel installationskod');
-  const name = reqStr(b.name, 'Namn');
+  const name = vName(b.name);
   const email = vEmail(b.email);
   const phone = vPhone(b.phone, false);
   const hash = await hashPassword(vPassword(b.password));
@@ -342,14 +403,34 @@ app.post('/api/setup', async (c) => {
 app.post('/api/login', async (c) => {
   const b = await readBody(c);
   const email = vEmail(b.email);
-  const password = typeof b.password === 'string' ? b.password : '';
-  const u = await first<{ id: number; password_hash: string | null }>(
+  const password = typeof b.password === 'string' ? b.password.slice(0, 200) : '';
+  await rateLimit(c.env.LOGIN_LIMIT, `login:${clientIp(c)}`, 'För många inloggningsförsök. Vänta en minut och försök igen.');
+  const u = await first<{ id: number; password_hash: string | null; locked_until: string | null }>(
     c,
-    'SELECT id, password_hash FROM users WHERE email = ?',
+    'SELECT id, password_hash, locked_until FROM users WHERE email = ?',
     email,
   );
-  const ok = u?.password_hash ? await verifyPassword(password, u.password_hash) : false;
-  if (!u || !ok) fail(401, 'Fel e-post eller lösenord');
+  if (u?.locked_until && u.locked_until > nowIso()) {
+    fail(429, 'För många felaktiga försök. Vänta en kvart, eller välj nytt lösenord via "Glömt lösenordet?".');
+  }
+  // Räkna alltid ut en hash, så att svarstiden inte avslöjar om adressen finns.
+  const ok = await verifyPassword(password, u?.password_hash ?? (await getDummyHash()));
+  if (!u || !u.password_hash || !ok) {
+    if (u) {
+      const lockUntil = new Date(Date.now() + LOCKOUT_MIN * 60_000).toISOString();
+      await run(
+        c,
+        `UPDATE users SET failed_logins = failed_logins + 1,
+                locked_until = CASE WHEN failed_logins + 1 >= ? THEN ? ELSE locked_until END
+          WHERE id = ?`,
+        MAX_FAILED_LOGINS,
+        lockUntil,
+        u.id,
+      );
+    }
+    fail(401, 'Fel e-post eller lösenord');
+  }
+  await run(c, 'UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?', u!.id);
   await createSession(c, u!.id);
   return c.json({ ok: true });
 });
@@ -357,13 +438,14 @@ app.post('/api/login', async (c) => {
 app.post('/api/logout', async (c) => {
   const token = getCookie(c, SESSION_COOKIE);
   if (token) await run(c, 'DELETE FROM sessions WHERE id = ?', await sha256(token));
-  deleteCookie(c, SESSION_COOKIE, { path: '/' });
+  deleteCookie(c, SESSION_COOKIE, { path: '/', secure: true });
   return c.json({ ok: true });
 });
 
 app.post('/api/forgot', async (c) => {
   const b = await readBody(c);
   const email = vEmail(b.email);
+  await rateLimit(c.env.MAIL_LIMIT, `forgot:${clientIp(c)}`, 'För många försök. Vänta en minut och försök igen.');
   const u = await first<{ id: number; name: string; email: string; reset_sent_at: string | null; active: number }>(
     c,
     'SELECT id, name, email, reset_sent_at, (password_hash IS NOT NULL) AS active FROM users WHERE email = ?',
@@ -380,29 +462,36 @@ app.post('/api/forgot', async (c) => {
   return c.json({ ok: true });
 });
 
-app.get('/api/invite/:token', async (c) => {
+const inviteToken = (b: Body) => (typeof b.token === 'string' && b.token.length <= 100 ? b.token : '');
+
+app.post('/api/invite/check', async (c) => {
+  const b = await readBody(c);
+  await rateLimit(c.env.LOGIN_LIMIT, `invite:${clientIp(c)}`, 'För många försök. Vänta en minut.');
   const u = await first<{ name: string; email: string; active: number }>(
     c,
     'SELECT name, email, (password_hash IS NOT NULL) AS active FROM users WHERE invite_hash = ? AND invite_expires > ?',
-    await sha256(c.req.param('token')),
+    await sha256(inviteToken(b)),
     nowIso(),
   );
   return c.json(u ?? fail(404, 'Länken är ogiltig eller har gått ut. Be styrelsen om en ny.'));
 });
 
-app.post('/api/invite/:token', async (c) => {
+app.post('/api/invite', async (c) => {
   const b = await readBody(c);
+  await rateLimit(c.env.LOGIN_LIMIT, `invite:${clientIp(c)}`, 'För många försök. Vänta en minut.');
   const hash = await hashPassword(vPassword(b.password));
   const u = await first<{ id: number }>(
     c,
     'SELECT id FROM users WHERE invite_hash = ? AND invite_expires > ?',
-    await sha256(c.req.param('token')),
+    await sha256(inviteToken(b)),
     nowIso(),
   );
   if (!u) fail(404, 'Länken är ogiltig eller har gått ut. Be styrelsen om en ny.');
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'UPDATE users SET password_hash = ?, invite_hash = NULL, invite_expires = NULL WHERE id = ?',
+      `UPDATE users SET password_hash = ?, invite_hash = NULL, invite_expires = NULL,
+              failed_logins = 0, locked_until = NULL
+        WHERE id = ?`,
     ).bind(hash, u!.id),
     c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(u!.id),
   ]);
@@ -473,7 +562,7 @@ app.get('/api/me', auth, async (c) => {
 app.put('/api/me', auth, async (c) => {
   const b = await readBody(c);
   const u = c.get('user');
-  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', reqStr(b.name, 'Namn'), vPhone(b.phone, false), u.id);
+  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', vName(b.name), vPhone(b.phone, false), u.id);
   return c.json({ ok: true });
 });
 
@@ -503,10 +592,19 @@ app.put('/api/me/prefs', auth, async (c) => {
 app.post('/api/me/password', auth, async (c) => {
   const b = await readBody(c);
   const u = c.get('user');
+  await rateLimit(c.env.LOGIN_LIMIT, `password:${u.id}`, 'För många försök. Vänta en minut.');
   const row = await first<{ password_hash: string }>(c, 'SELECT password_hash FROM users WHERE id = ?', u.id);
   const ok = row?.password_hash && typeof b.current === 'string' && (await verifyPassword(b.current, row.password_hash));
   if (!ok) fail(400, 'Nuvarande lösenord är fel');
-  await run(c, 'UPDATE users SET password_hash = ? WHERE id = ?', await hashPassword(vPassword(b.password)), u.id);
+  const hash = await hashPassword(vPassword(b.password));
+  // Nytt lösenord: logga ut alla andra enheter och gör väntande länkar ogiltiga.
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE users SET password_hash = ?, invite_hash = NULL, invite_expires = NULL WHERE id = ?').bind(
+      hash,
+      u.id,
+    ),
+    c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').bind(u.id, c.get('sessionId')),
+  ]);
   return c.json({ ok: true });
 });
 
@@ -550,6 +648,7 @@ app.post('/api/offers', auth, async (c) => {
   const start = vTime(b.start_at, 'Från');
   const end = vTime(b.end_at, 'Till');
   const note = optStr(b.note, 'Meddelande', 300);
+  await rateLimit(c.env.ACTION_LIMIT, `action:${u.id}`, 'Du gör för många ändringar på kort tid. Vänta en minut.');
   if (start < nowHour()) fail(400, 'Starttiden har redan passerat');
   if (end <= start) fail(400, 'Sluttiden måste vara efter starttiden');
   if (hoursBetween(start, end) > MAX_OFFER_HOURS) fail(400, 'Perioden får vara högst ett år');
@@ -587,14 +686,15 @@ app.delete('/api/offers/:id', auth, async (c) => {
   );
   if (!offer) fail(404, 'Hittades inte');
   if (u.role !== 'admin' && offer!.owner_id !== u.id && offer!.creator_id !== u.id) fail(403, 'Inte tillåtet');
-  const upcoming = await first<{ n: number }>(
+  // I ett enda anrop, så att en bokning som görs samtidigt inte kan raderas utan besked.
+  const res = await run(
     c,
-    'SELECT COUNT(*) AS n FROM bookings WHERE offer_id = ? AND end_at > ?',
+    'DELETE FROM offers WHERE id = ? AND NOT EXISTS (SELECT 1 FROM bookings WHERE offer_id = ? AND end_at > ?)',
+    id,
     id,
     nowHour(),
   );
-  if (upcoming!.n > 0) fail(409, 'Det finns bokningar på perioden. Avboka dem först (kontakta gärna bokaren).');
-  await run(c, 'DELETE FROM offers WHERE id = ?', id);
+  if (!res.meta.changes) fail(409, 'Det finns bokningar på perioden. Avboka dem först (kontakta gärna bokaren).');
   return c.json({ ok: true });
 });
 
@@ -606,6 +706,16 @@ app.post('/api/bookings', auth, async (c) => {
   const end = vTime(b.end_at, 'Till');
   const phone = vPhone(b.phone)!;
   const reg = vRegNumber(b.reg_number);
+  await rateLimit(c.env.ACTION_LIMIT, `action:${u.id}`, 'Du gör för många ändringar på kort tid. Vänta en minut.');
+  const mine = await first<{ n: number }>(
+    c,
+    'SELECT COUNT(*) AS n FROM bookings WHERE user_id = ? AND end_at > ?',
+    u.id,
+    nowHour(),
+  );
+  if (mine!.n >= MAX_UPCOMING_BOOKINGS) {
+    fail(409, `Du kan ha högst ${MAX_UPCOMING_BOOKINGS} kommande bokningar samtidigt, så att fler grannar får chansen.`);
+  }
 
   const offer = await first<Range & { owner_id: number | null }>(
     c,
@@ -668,6 +778,7 @@ app.post('/api/bookings', auth, async (c) => {
 app.delete('/api/bookings/:id', auth, async (c) => {
   const u = c.get('user');
   const id = vId(c.req.param('id'));
+  await rateLimit(c.env.ACTION_LIMIT, `action:${u.id}`, 'Du gör för många ändringar på kort tid. Vänta en minut.');
   type Row = Range & {
     user_id: number;
     owner_id: number | null;
@@ -750,7 +861,7 @@ app.get('/api/admin/users', async (c) => {
 
 app.post('/api/admin/users', async (c) => {
   const b = await readBody(c);
-  const name = reqStr(b.name, 'Namn');
+  const name = vName(b.name);
   const email = vEmail(b.email);
   const phone = vPhone(b.phone, false);
   const apartment = optStr(b.apartment, 'Lägenhet', 50);
@@ -773,11 +884,12 @@ app.post('/api/admin/users', async (c) => {
   }
   if (b.queue === true || b.queue === 'on') await addToQueue(c, id!);
   const inviteUrl = await newInvite(c, id!);
+  const hours = INVITE_HOURS;
   const emailed =
     b.send_invite === true || b.send_invite === 'on'
       ? await sendMail(c.env, inviteMail({ name, email }, inviteUrl, false, INVITE_HOURS))
       : false;
-  return c.json({ ok: true, id: id!, inviteUrl, emailed, email });
+  return c.json({ ok: true, id: id!, inviteUrl, emailed, email, hours });
 });
 
 app.put('/api/admin/users/:id', async (c) => {
@@ -789,7 +901,7 @@ app.put('/api/admin/users/:id', async (c) => {
     const res = await run(
       c,
       'UPDATE users SET name = ?, email = ?, phone = ?, apartment = ?, role = ? WHERE id = ?',
-      reqStr(b.name, 'Namn'),
+      vName(b.name),
       vEmail(b.email),
       vPhone(b.phone, false),
       optStr(b.apartment, 'Lägenhet', 50),
@@ -820,12 +932,48 @@ app.post('/api/admin/users/:id/invite', async (c) => {
     id,
   );
   if (!u) fail(404, 'Medlemmen finns inte');
-  const inviteUrl = await newInvite(c, id);
-  const emailed = b.send === true ? await sendMail(c.env, inviteMail(u!, inviteUrl, !!u!.active, INVITE_HOURS)) : false;
-  return c.json({ ok: true, inviteUrl, emailed, email: u!.email });
+  // Aktiva konton får en kortlivad länk för nytt lösenord; nya konton en längre inbjudan.
+  const hours = u!.active ? ADMIN_RESET_HOURS : INVITE_HOURS;
+  const inviteUrl = await newInvite(c, id, hours);
+  const emailed = b.send === true ? await sendMail(c.env, inviteMail(u!, inviteUrl, !!u!.active, hours)) : false;
+  return c.json({ ok: true, inviteUrl, emailed, email: u!.email, hours });
 });
 
 // --- Admin: platser --------------------------------------------------------
+
+/**
+ * När en plats får en ny innehavare (eller blir ledig) ska ingen annans utlåning ligga kvar:
+ * kommande utlåningar som inte lagts ut av den nya innehavaren tas bort, och den som
+ * hade bokat dem får besked.
+ */
+async function dropStaleOffers(c: C, spotId: number, ownerId: number | null) {
+  const now = nowHour();
+  const affected = await all<Range & { name: string; email: string; spot_number: string }>(
+    c,
+    `SELECT b.start_at, b.end_at, bu.name, bu.email, s.number AS spot_number
+       FROM bookings b
+       JOIN offers o ON o.id = b.offer_id
+       JOIN spots s ON s.id = o.spot_id
+       JOIN users bu ON bu.id = b.user_id
+      WHERE o.spot_id = ? AND o.user_id IS NOT ? AND b.end_at > ?`,
+    spotId,
+    ownerId,
+    now,
+  );
+  await run(c, 'DELETE FROM offers WHERE spot_id = ? AND user_id IS NOT ? AND end_at > ?', spotId, ownerId, now);
+  for (const a of affected) {
+    mailLater(c, {
+      to: a.email,
+      subject: `Din bokning av plats ${a.spot_number} är avbokad`,
+      heading: 'Din bokning är avbokad',
+      paragraphs: [
+        `Hej ${a.name}! Plats ${a.spot_number} har fått en ny innehavare, så din bokning ${fmtRange(a.start_at, a.end_at)} gäller inte längre.`,
+        'Titta gärna efter en annan ledig plats i appen.',
+      ],
+      action: { label: 'Se lediga platser', url: `${appOrigin(c)}/#/lediga` },
+    });
+  }
+}
 
 app.get('/api/admin/spots', async (c) => {
   const spots = await all<{ number: string }>(
@@ -872,6 +1020,8 @@ app.put('/api/admin/spots/:id', async (c) => {
   const number = reqStr(b.number, 'Platsnummer', 20);
   const description = optStr(b.description, 'Beskrivning', 200);
   const userId = b.user_id === null || b.user_id === '' || b.user_id === undefined ? null : vId(b.user_id, 'medlem');
+  const before = await first<{ user_id: number | null }>(c, 'SELECT user_id FROM spots WHERE id = ?', id);
+  if (!before) fail(404, 'Platsen finns inte');
   const stmts = [
     c.env.DB.prepare(
       'UPDATE spots SET number = ?, description = ?, accessible = ?, charger = ?, user_id = ? WHERE id = ?',
@@ -886,6 +1036,7 @@ app.put('/api/admin/spots/:id', async (c) => {
     if (isUniqueError(e)) fail(409, 'Det platsnumret finns redan');
     throw e;
   }
+  if (before!.user_id !== userId) await dropStaleOffers(c, id, userId);
   return c.json({ ok: true });
 });
 
@@ -961,6 +1112,7 @@ app.post('/api/admin/queue/:userId/assign', async (c) => {
   const res = await run(c, 'UPDATE spots SET user_id = ? WHERE id = ? AND user_id IS NULL', userId, spotId);
   if (!res.meta.changes) fail(409, 'Platsen är inte ledig');
   await run(c, 'DELETE FROM queue WHERE user_id = ?', userId);
+  await dropStaleOffers(c, spotId, userId);
   return c.json({ ok: true });
 });
 

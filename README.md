@@ -31,6 +31,35 @@ Körs helt på Cloudflare: en Worker (API, `src/index.ts`) och en D1-databas (SQ
 
 Inloggning sker med e-post och lösenord. Inga mejl skickas från appen. Admin skickar inbjudningslänken själv, via SMS eller mejl (knappen "Dela" på mobilen).
 
+## Säkerhet
+
+- **Inloggning:**
+  - Lösenord hashas med PBKDF2 och salt.
+  - Sessionscookien `__Host-session` har HttpOnly, Secure och SameSite=Lax. Sessionen lagras hashad.
+  - Byte av lösenord loggar ut alla andra enheter.
+- **Gissning av lösenord:**
+  - Högst 10 inloggningsförsök per minut och IP-adress.
+  - Kontot spärras i 15 minuter efter 10 fel. Spärren hävs om användaren väljer nytt lösenord via länk.
+  - Svarstiden är densamma oavsett om adressen finns eller inte.
+- **Engångslänkar:** inbjudan gäller 14 dagar. "Glömt lösenordet?" gäller 2 timmar, och länk från admin 24 timmar. Länkarna lagras hashade och använder alltid den fasta adressen `APP_ORIGIN`, aldrig request-headers.
+- **API:**
+  - CSRF-skydd: exakt `application/json` och kontroll av `Origin`.
+  - Behörighet kontrolleras i varje anrop.
+  - Alla SQL-frågor är parametriserade.
+  - API-svar cachas inte.
+- **Begränsningar:**
+  - Hastighetsgräns på mejl, bokningar och utlåning.
+  - Högst 5 kommande bokningar per person.
+  - Namn får inte innehålla länkar eller adresser.
+- **Webbläsaren:**
+  - Strikt CSP utan inline-skript (`public/_headers`).
+  - HSTS, skydd mot inramning, nosniff och `Referrer-Policy: no-referrer`.
+  - Cloudflare-zonen tvingar HTTPS och minst TLS 1.2.
+- **Utrullning:**
+  - Deploy-tokenen finns bara i stegen för migrering och deploy.
+  - Beroenden installeras utan installationsskript.
+  - Actions är låsta till exakta commits.
+
 ## Driftsättning (första gången)
 
 ```sh
