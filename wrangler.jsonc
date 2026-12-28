@@ -32,5 +32,7 @@
     { "name": "MAIL_LIMIT", "namespace_id": "4102", "simple": { "limit": 5, "period": 60 } },
     { "name": "ACTION_LIMIT", "namespace_id": "4103", "simple": { "limit": 15, "period": 60 } }
   ],
+  // Varje natt 03:17 UTC: rensa loggposter äldre än 45 dagar och utgångna sessioner.
+  "triggers": { "crons": ["17 3 * * *"] },
   "observability": { "enabled": true }
 }

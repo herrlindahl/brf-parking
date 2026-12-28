@@ -56,6 +56,8 @@ const RESET_COOLDOWN_MIN = 15;
 const MAX_FAILED_LOGINS = 10;
 const LOCKOUT_MIN = 15;
 const MAX_UPCOMING_BOOKINGS = 5;
+const LOG_DAYS = 45;
+const LOG_PAGE_MAX = 1000;
 const PBKDF2_ITER = 100_000; // max som Workers tillåter
 const MAX_OFFER_HOURS = 366 * 24;
 
@@ -313,6 +315,39 @@ async function rateLimit(limiter: RateLimit | undefined, key: string, message: s
   if (!success) fail(429, message);
 }
 
+// ---------------------------------------------------------------------------
+// Händelselogg (läses av admin, kan inte ändras – se migrations/0007)
+// ---------------------------------------------------------------------------
+
+type Actor = { id: number | null; name: string } | null;
+
+/**
+ * Skriver en händelse i loggen. Utförare är den inloggade användaren om inget annat anges.
+ * IP-adress sparas bara när `ip` är satt (inloggningshändelser). Ett fel i loggningen
+ * stoppar aldrig själva åtgärden.
+ */
+async function audit(c: C, action: string, details = '', opts: { actor?: Actor; ip?: boolean } = {}) {
+  const user = c.get('user') as User | undefined;
+  const actor = opts.actor !== undefined ? opts.actor : user ? { id: user.id, name: user.name } : null;
+  try {
+    await run(
+      c,
+      'INSERT INTO audit_log (at, actor_id, actor_name, action, details, ip) VALUES (?, ?, ?, ?, ?, ?)',
+      nowIso(),
+      actor?.id ?? null,
+      actor?.name ?? null,
+      action,
+      details.slice(0, 500),
+      opts.ip ? clientIp(c) : null,
+    );
+  } catch (e) {
+    console.error('Kunde inte skriva i loggen', e);
+  }
+}
+
+const who = (name: string | null | undefined, apartment?: string | null) =>
+  `${name ?? 'okänd'}${apartment ? ` (lgh ${apartment})` : ''}`;
+
 /** Ny engångslänk för att välja lösenord (inbjudan eller återställning). */
 async function newInvite(c: C, userId: number, hours = INVITE_HOURS): Promise<string> {
   const token = randomToken();
@@ -362,8 +397,14 @@ const app = new Hono<AppEnv>();
 app.use('/api/*', apiGuard);
 app.use('/api/admin/*', auth, adminOnly);
 
-app.onError((err, c) => {
-  if (err instanceof HttpError) return c.json({ error: err.message }, err.status as 400);
+app.onError(async (err, c) => {
+  if (err instanceof HttpError) {
+    // Inloggad användare som försöker något den inte har behörighet till
+    if (err.status === 403 && c.get('user')) {
+      await audit(c, 'security.denied', `${c.req.method} ${new URL(c.req.url).pathname}: ${err.message}`);
+    }
+    return c.json({ error: err.message }, err.status as 400);
+  }
   console.error(err);
   return c.json({ error: 'Något gick fel på servern' }, 500);
 });
@@ -394,6 +435,10 @@ app.post('/api/setup', async (c) => {
     hash,
   );
   if (!res.meta.changes) fail(409, 'Appen är redan installerad');
+  await audit(c, 'auth.setup', `Appen installerad, ${name} är första admin`, {
+    actor: { id: res.meta.last_row_id, name },
+    ip: true,
+  });
   await createSession(c, res.meta.last_row_id);
   return c.json({ ok: true });
 });
@@ -405,9 +450,9 @@ app.post('/api/login', async (c) => {
   const email = vEmail(b.email);
   const password = typeof b.password === 'string' ? b.password.slice(0, 200) : '';
   await rateLimit(c.env.LOGIN_LIMIT, `login:${clientIp(c)}`, 'För många inloggningsförsök. Vänta en minut och försök igen.');
-  const u = await first<{ id: number; password_hash: string | null; locked_until: string | null }>(
+  const u = await first<{ id: number; name: string; password_hash: string | null; locked_until: string | null }>(
     c,
-    'SELECT id, password_hash, locked_until FROM users WHERE email = ?',
+    'SELECT id, name, password_hash, locked_until FROM users WHERE email = ?',
     email,
   );
   if (u?.locked_until && u.locked_until > nowIso()) {
@@ -418,26 +463,46 @@ app.post('/api/login', async (c) => {
   if (!u || !u.password_hash || !ok) {
     if (u) {
       const lockUntil = new Date(Date.now() + LOCKOUT_MIN * 60_000).toISOString();
-      await run(
+      const r = await first<{ failed_logins: number }>(
         c,
         `UPDATE users SET failed_logins = failed_logins + 1,
                 locked_until = CASE WHEN failed_logins + 1 >= ? THEN ? ELSE locked_until END
-          WHERE id = ?`,
+          WHERE id = ? RETURNING failed_logins`,
         MAX_FAILED_LOGINS,
         lockUntil,
         u.id,
       );
+      const actor = { id: u.id, name: u.name };
+      await audit(c, 'auth.login_failed', u.password_hash ? 'Fel lösenord' : 'Kontot är inte aktiverat', { actor, ip: true });
+      if (r?.failed_logins === MAX_FAILED_LOGINS) {
+        await audit(c, 'auth.locked', `Kontot spärrat i ${LOCKOUT_MIN} minuter efter ${MAX_FAILED_LOGINS} felaktiga försök`, {
+          actor,
+          ip: true,
+        });
+      }
+    } else {
+      await audit(c, 'auth.login_failed', `Okänd adress: ${email}`, { actor: null, ip: true });
     }
     fail(401, 'Fel e-post eller lösenord');
   }
   await run(c, 'UPDATE users SET failed_logins = 0, locked_until = NULL WHERE id = ?', u!.id);
+  await audit(c, 'auth.login', '', { actor: { id: u!.id, name: u!.name }, ip: true });
   await createSession(c, u!.id);
   return c.json({ ok: true });
 });
 
 app.post('/api/logout', async (c) => {
   const token = getCookie(c, SESSION_COOKIE);
-  if (token) await run(c, 'DELETE FROM sessions WHERE id = ?', await sha256(token));
+  if (token) {
+    const sid = await sha256(token);
+    const u = await first<{ id: number; name: string }>(
+      c,
+      'SELECT u.id, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?',
+      sid,
+    );
+    await run(c, 'DELETE FROM sessions WHERE id = ?', sid);
+    if (u) await audit(c, 'auth.logout', '', { actor: u, ip: true });
+  }
   deleteCookie(c, SESSION_COOKIE, { path: '/', secure: true });
   return c.json({ ok: true });
 });
@@ -457,6 +522,10 @@ app.post('/api/forgot', async (c) => {
     const hours = u.active ? RESET_HOURS : INVITE_HOURS;
     const url = await newInvite(c, u.id, hours);
     mailLater(c, inviteMail(u, url, !!u.active, hours));
+    await audit(c, 'auth.reset_requested', `Länk för ${u.active ? 'nytt lösenord' : 'att aktivera kontot'} mejlad till ${u.email}`, {
+      actor: { id: u.id, name: u.name },
+      ip: true,
+    });
   }
   // Samma svar oavsett om adressen finns, så att ingen kan pröva fram medlemmarnas adresser.
   return c.json({ ok: true });
@@ -480,9 +549,9 @@ app.post('/api/invite', async (c) => {
   const b = await readBody(c);
   await rateLimit(c.env.LOGIN_LIMIT, `invite:${clientIp(c)}`, 'För många försök. Vänta en minut.');
   const hash = await hashPassword(vPassword(b.password));
-  const u = await first<{ id: number }>(
+  const u = await first<{ id: number; name: string; active: number }>(
     c,
-    'SELECT id FROM users WHERE invite_hash = ? AND invite_expires > ?',
+    'SELECT id, name, (password_hash IS NOT NULL) AS active FROM users WHERE invite_hash = ? AND invite_expires > ?',
     await sha256(inviteToken(b)),
     nowIso(),
   );
@@ -495,6 +564,10 @@ app.post('/api/invite', async (c) => {
     ).bind(hash, u!.id),
     c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(u!.id),
   ]);
+  await audit(c, 'auth.password_set', u!.active ? 'Nytt lösenord valt via länk' : 'Kontot aktiverat via inbjudan', {
+    actor: { id: u!.id, name: u!.name },
+    ip: true,
+  });
   await createSession(c, u!.id);
   return c.json({ ok: true });
 });
@@ -562,7 +635,13 @@ app.get('/api/me', auth, async (c) => {
 app.put('/api/me', auth, async (c) => {
   const b = await readBody(c);
   const u = c.get('user');
-  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', vName(b.name), vPhone(b.phone, false), u.id);
+  const name = vName(b.name);
+  const phone = vPhone(b.phone, false);
+  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', name, phone, u.id);
+  const changed = [name !== u.name ? `namn ${u.name} → ${name}` : '', (phone ?? null) !== (u.phone ?? null) ? 'telefonnummer' : '']
+    .filter(Boolean)
+    .join(', ');
+  if (changed) await audit(c, 'account.profile', `Ändrade ${changed}`);
   return c.json({ ok: true });
 });
 
@@ -605,6 +684,7 @@ app.post('/api/me/password', auth, async (c) => {
     ),
     c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').bind(u.id, c.get('sessionId')),
   ]);
+  await audit(c, 'account.password', 'Bytte lösenord (andra enheter utloggade)', { ip: true });
   return c.json({ ok: true });
 });
 
@@ -653,7 +733,7 @@ app.post('/api/offers', auth, async (c) => {
   if (end <= start) fail(400, 'Sluttiden måste vara efter starttiden');
   if (hoursBetween(start, end) > MAX_OFFER_HOURS) fail(400, 'Perioden får vara högst ett år');
 
-  const spot = await first<{ user_id: number | null }>(c, 'SELECT user_id FROM spots WHERE id = ?', spotId);
+  const spot = await first<{ user_id: number | null; number: string }>(c, 'SELECT user_id, number FROM spots WHERE id = ?', spotId);
   if (!spot) fail(404, 'Platsen finns inte');
   if (spot!.user_id !== u.id && u.role !== 'admin') fail(403, 'Det här är inte din plats');
 
@@ -672,15 +752,20 @@ app.post('/api/offers', auth, async (c) => {
     start,
   );
   if (!res.meta.changes) fail(409, 'Platsen är redan utlagd under delar av den perioden');
+  await audit(
+    c,
+    'offer.create',
+    `Plats ${spot!.number}, ${fmtRange(start, end)}${spot!.user_id !== u.id ? ' (åt innehavaren)' : ''}`,
+  );
   return c.json({ ok: true, id: res.meta.last_row_id });
 });
 
 app.delete('/api/offers/:id', auth, async (c) => {
   const u = c.get('user');
   const id = vId(c.req.param('id'));
-  const offer = await first<{ owner_id: number | null; creator_id: number }>(
+  const offer = await first<Range & { owner_id: number | null; creator_id: number; spot_number: string }>(
     c,
-    `SELECT s.user_id AS owner_id, o.user_id AS creator_id
+    `SELECT s.user_id AS owner_id, o.user_id AS creator_id, s.number AS spot_number, o.start_at, o.end_at
        FROM offers o JOIN spots s ON s.id = o.spot_id WHERE o.id = ?`,
     id,
   );
@@ -695,6 +780,7 @@ app.delete('/api/offers/:id', auth, async (c) => {
     nowHour(),
   );
   if (!res.meta.changes) fail(409, 'Det finns bokningar på perioden. Avboka dem först (kontakta gärna bokaren).');
+  await audit(c, 'offer.delete', `Plats ${offer!.spot_number}, ${fmtRange(offer!.start_at, offer!.end_at)}`);
   return c.json({ ok: true });
 });
 
@@ -754,6 +840,8 @@ app.post('/api/bookings', auth, async (c) => {
       WHERE o.id = ?`,
     offerId,
   );
+  const spotNo = owner?.spot_number ?? (await first<{ n: string }>(c, 'SELECT s.number AS n FROM offers o JOIN spots s ON s.id = o.spot_id WHERE o.id = ?', offerId))?.n;
+  await audit(c, 'booking.create', `Plats ${spotNo}, ${fmtRange(start, end)}, regnr ${reg}${owner ? `, innehavare ${owner.name}` : ''}`);
   if (owner) {
     mailLater(c, {
       to: owner.email,
@@ -804,6 +892,11 @@ app.delete('/api/bookings/:id', auth, async (c) => {
   if (!bk) fail(404, 'Bokningen finns inte');
   if (u.role !== 'admin' && bk!.user_id !== u.id && bk!.owner_id !== u.id) fail(403, 'Inte tillåtet');
   await run(c, 'DELETE FROM bookings WHERE id = ?', id);
+  await audit(
+    c,
+    'booking.cancel',
+    `Plats ${bk!.spot_number}, ${fmtRange(bk!.start_at, bk!.end_at)}, regnr ${bk!.reg_number}${bk!.user_id !== u.id ? `, bokad av ${bk!.booker_name}` : ''}`,
+  );
 
   // Bara kommande/pågående bokningar är intressanta att meddela om.
   if (bk!.end_at > nowHour()) {
@@ -882,13 +975,19 @@ app.post('/api/admin/users', async (c) => {
     if (isUniqueError(e)) fail(409, 'Det finns redan en medlem med den e-postadressen');
     throw e;
   }
-  if (b.queue === true || b.queue === 'on') await addToQueue(c, id!);
+  const queued = b.queue === true || b.queue === 'on';
+  if (queued) await addToQueue(c, id!);
   const inviteUrl = await newInvite(c, id!);
   const hours = INVITE_HOURS;
   const emailed =
     b.send_invite === true || b.send_invite === 'on'
       ? await sendMail(c.env, inviteMail({ name, email }, inviteUrl, false, INVITE_HOURS))
       : false;
+  await audit(
+    c,
+    'member.create',
+    `${who(name, apartment)}, ${email}${role === 'admin' ? ', admin' : ''}${queued ? ', ställd i kön' : ''}; inbjudan ${emailed ? 'mejlad' : 'som länk'}`,
+  );
   return c.json({ ok: true, id: id!, inviteUrl, emailed, email, hours });
 });
 
@@ -897,29 +996,48 @@ app.put('/api/admin/users/:id', async (c) => {
   const b = await readBody(c);
   const role = vRole(b.role);
   if (id === c.get('user').id && role !== 'admin') fail(400, 'Du kan inte ta bort din egen admin-behörighet');
+  const next = {
+    name: vName(b.name),
+    email: vEmail(b.email),
+    phone: vPhone(b.phone, false) ?? null,
+    apartment: optStr(b.apartment, 'Lägenhet', 50) ?? null,
+    role,
+  };
+  const before = await first<typeof next>(c, 'SELECT name, email, phone, apartment, role FROM users WHERE id = ?', id);
+  if (!before) fail(404, 'Medlemmen finns inte');
   try {
-    const res = await run(
+    await run(
       c,
       'UPDATE users SET name = ?, email = ?, phone = ?, apartment = ?, role = ? WHERE id = ?',
-      vName(b.name),
-      vEmail(b.email),
-      vPhone(b.phone, false),
-      optStr(b.apartment, 'Lägenhet', 50),
-      role,
+      next.name,
+      next.email,
+      next.phone,
+      next.apartment,
+      next.role,
       id,
     );
-    if (!res.meta.changes) fail(404, 'Medlemmen finns inte');
   } catch (e) {
     if (isUniqueError(e)) fail(409, 'Det finns redan en medlem med den e-postadressen');
     throw e;
   }
+  const labels = { name: 'namn', email: 'e-post', phone: 'telefon', apartment: 'lägenhet', role: 'roll' } as const;
+  const changes = (Object.keys(labels) as (keyof typeof labels)[])
+    .filter((k) => (before![k] ?? null) !== next[k])
+    .map((k) => (k === 'phone' ? labels[k] : `${labels[k]} ${before![k] ?? '–'} → ${next[k] ?? '–'}`));
+  if (changes.length) await audit(c, 'member.update', `${before!.name}: ${changes.join(', ')}`);
   return c.json({ ok: true });
 });
 
 app.delete('/api/admin/users/:id', async (c) => {
   const id = vId(c.req.param('id'));
   if (id === c.get('user').id) fail(400, 'Du kan inte ta bort dig själv');
+  const gone = await first<{ name: string; email: string; apartment: string | null }>(
+    c,
+    'SELECT name, email, apartment FROM users WHERE id = ?',
+    id,
+  );
   await run(c, 'DELETE FROM users WHERE id = ?', id);
+  if (gone) await audit(c, 'member.delete', `${who(gone.name, gone.apartment)}, ${gone.email}`);
   return c.json({ ok: true });
 });
 
@@ -936,6 +1054,11 @@ app.post('/api/admin/users/:id/invite', async (c) => {
   const hours = u!.active ? ADMIN_RESET_HOURS : INVITE_HOURS;
   const inviteUrl = await newInvite(c, id, hours);
   const emailed = b.send === true ? await sendMail(c.env, inviteMail(u!, inviteUrl, !!u!.active, hours)) : false;
+  await audit(
+    c,
+    'member.invite',
+    `${u!.active ? 'Länk för nytt lösenord' : 'Ny inbjudan'} till ${u!.name}, ${emailed ? `mejlad till ${u!.email}` : 'visad som länk'}`,
+  );
   return c.json({ ok: true, inviteUrl, emailed, email: u!.email, hours });
 });
 
@@ -960,7 +1083,15 @@ async function dropStaleOffers(c: C, spotId: number, ownerId: number | null) {
     ownerId,
     now,
   );
-  await run(c, 'DELETE FROM offers WHERE spot_id = ? AND user_id IS NOT ? AND end_at > ?', spotId, ownerId, now);
+  const res = await run(c, 'DELETE FROM offers WHERE spot_id = ? AND user_id IS NOT ? AND end_at > ?', spotId, ownerId, now);
+  if (res.meta.changes) {
+    await audit(
+      c,
+      'booking.auto_cancel',
+      `Plats ${affected[0]?.spot_number ?? spotId} bytte innehavare: ${res.meta.changes} utlåning(ar) borttagna` +
+        (affected.length ? `, avbokade och meddelade: ${affected.map((a) => a.name).join(', ')}` : ''),
+    );
+  }
   for (const a of affected) {
     mailLater(c, {
       to: a.email,
@@ -1011,6 +1142,10 @@ app.post('/api/admin/spots', async (c) => {
   );
   const results = await c.env.DB.batch(numbers.map((n) => stmt.bind(n, description, accessible, charger)));
   const created = results.reduce((sum, r) => sum + (r.meta.changes ?? 0), 0);
+  if (created) {
+    const extra = [accessible ? 'handikappplats' : '', charger ? 'laddplats' : ''].filter(Boolean).join(', ');
+    await audit(c, 'spot.create', `${created} plats(er) skapade: ${input}${extra ? ` (${extra})` : ''}`);
+  }
   return c.json({ ok: true, created, skipped: numbers.length - created });
 });
 
@@ -1020,7 +1155,19 @@ app.put('/api/admin/spots/:id', async (c) => {
   const number = reqStr(b.number, 'Platsnummer', 20);
   const description = optStr(b.description, 'Beskrivning', 200);
   const userId = b.user_id === null || b.user_id === '' || b.user_id === undefined ? null : vId(b.user_id, 'medlem');
-  const before = await first<{ user_id: number | null }>(c, 'SELECT user_id FROM spots WHERE id = ?', id);
+  const before = await first<{
+    user_id: number | null;
+    number: string;
+    description: string | null;
+    accessible: number;
+    charger: number;
+    holder: string | null;
+  }>(
+    c,
+    `SELECT s.user_id, s.number, s.description, s.accessible, s.charger, u.name AS holder
+       FROM spots s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`,
+    id,
+  );
   if (!before) fail(404, 'Platsen finns inte');
   const stmts = [
     c.env.DB.prepare(
@@ -1036,12 +1183,29 @@ app.put('/api/admin/spots/:id', async (c) => {
     if (isUniqueError(e)) fail(409, 'Det platsnumret finns redan');
     throw e;
   }
+  const changes: string[] = [];
+  if (before!.number !== number) changes.push(`nummer ${before!.number} → ${number}`);
+  if ((before!.description ?? null) !== (description ?? null)) changes.push('beskrivning');
+  if (!!before!.accessible !== !!vFlag(b.accessible)) changes.push(vFlag(b.accessible) ? 'blev handikappplats' : 'inte längre handikappplats');
+  if (!!before!.charger !== !!vFlag(b.charger)) changes.push(vFlag(b.charger) ? 'fick laddning' : 'utan laddning');
+  if (before!.user_id !== userId) {
+    const holder = userId ? (await first<{ name: string }>(c, 'SELECT name FROM users WHERE id = ?', userId))?.name : null;
+    changes.push(`innehavare ${before!.holder ?? 'ingen'} → ${holder ?? 'ingen (ledig)'}`);
+  }
+  if (changes.length) await audit(c, 'spot.update', `Plats ${before!.number}: ${changes.join(', ')}`);
   if (before!.user_id !== userId) await dropStaleOffers(c, id, userId);
   return c.json({ ok: true });
 });
 
 app.delete('/api/admin/spots/:id', async (c) => {
-  await run(c, 'DELETE FROM spots WHERE id = ?', vId(c.req.param('id')));
+  const id = vId(c.req.param('id'));
+  const spot = await first<{ number: string; holder: string | null }>(
+    c,
+    'SELECT s.number, u.name AS holder FROM spots s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?',
+    id,
+  );
+  await run(c, 'DELETE FROM spots WHERE id = ?', id);
+  if (spot) await audit(c, 'spot.delete', `Plats ${spot.number}${spot.holder ? ` (innehavare ${spot.holder})` : ''}`);
   return c.json({ ok: true });
 });
 
@@ -1073,9 +1237,10 @@ app.get('/api/admin/queue', async (c) => {
 app.post('/api/admin/queue', async (c) => {
   const b = await readBody(c);
   const userId = vId(b.user_id, 'medlem');
-  const u = await first(c, 'SELECT id FROM users WHERE id = ?', userId);
+  const u = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
   if (!u) fail(404, 'Medlemmen finns inte');
   await addToQueue(c, userId);
+  await audit(c, 'queue.add', `${who(u!.name, u!.apartment)} ställd sist i kön`);
   return c.json({ ok: true });
 });
 
@@ -1097,11 +1262,17 @@ app.post('/api/admin/queue/:userId/move', async (c) => {
     c.env.DB.prepare('UPDATE queue SET position = ? WHERE user_id = ?').bind(other.position, userId),
     c.env.DB.prepare('UPDATE queue SET position = ? WHERE user_id = ?').bind(me!.position, other.user_id),
   ]);
+  const names = await all<{ id: number; name: string }>(c, 'SELECT id, name FROM users WHERE id IN (?, ?)', userId, other.user_id);
+  const nameOf = (i: number) => names.find((n) => n.id === i)?.name ?? 'okänd';
+  await audit(c, 'queue.move', `${nameOf(userId)} flyttad ${up ? 'upp' : 'ner'} förbi ${nameOf(other.user_id)}`);
   return c.json({ ok: true });
 });
 
 app.delete('/api/admin/queue/:userId', async (c) => {
-  await run(c, 'DELETE FROM queue WHERE user_id = ?', vId(c.req.param('userId')));
+  const userId = vId(c.req.param('userId'));
+  const u = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
+  const res = await run(c, 'DELETE FROM queue WHERE user_id = ?', userId);
+  if (res.meta.changes) await audit(c, 'queue.remove', `${who(u?.name, u?.apartment)} borttagen ur kön`);
   return c.json({ ok: true });
 });
 
@@ -1112,8 +1283,59 @@ app.post('/api/admin/queue/:userId/assign', async (c) => {
   const res = await run(c, 'UPDATE spots SET user_id = ? WHERE id = ? AND user_id IS NULL', userId, spotId);
   if (!res.meta.changes) fail(409, 'Platsen är inte ledig');
   await run(c, 'DELETE FROM queue WHERE user_id = ?', userId);
+  const info = await first<{ name: string; apartment: string | null; number: string }>(
+    c,
+    'SELECT u.name, u.apartment, s.number FROM users u, spots s WHERE u.id = ? AND s.id = ?',
+    userId,
+    spotId,
+  );
+  await audit(c, 'queue.assign', `${who(info?.name, info?.apartment)} fick plats ${info?.number ?? spotId} från kön`);
   await dropStaleOffers(c, spotId, userId);
   return c.json({ ok: true });
 });
 
-export default app;
+// --- Admin: logg (bara läsning – det finns inget API för att ändra eller ta bort) ---
+
+const LOG_CATEGORIES = ['auth', 'account', 'offer', 'booking', 'member', 'spot', 'queue', 'security'] as const;
+
+app.get('/api/admin/log', async (c) => {
+  const cat = c.req.query('kat') ?? '';
+  const q = (c.req.query('q') ?? '').trim().slice(0, 100);
+  const limit = Math.min(Math.max(Number(c.req.query('limit')) || 100, 1), LOG_PAGE_MAX);
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (cat) {
+    if (!(LOG_CATEGORIES as readonly string[]).includes(cat)) fail(400, 'Okänd kategori');
+    where.push('action LIKE ?');
+    args.push(`${cat}.%`);
+  }
+  if (q) {
+    // LIKE med escape, så att % och _ i söktexten tolkas bokstavligt
+    const like = `%${q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+    where.push("(actor_name LIKE ? ESCAPE '\\' OR details LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')");
+    args.push(like, like, like);
+  }
+  const rows = await all(
+    c,
+    `SELECT id, at, actor_id, actor_name, action, details, ip FROM audit_log
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY at DESC, id DESC LIMIT ?`,
+    ...args,
+    limit + 1,
+  );
+  return c.json({ entries: rows.slice(0, limit), more: rows.length > limit, days: LOG_DAYS });
+});
+
+export default {
+  fetch: app.fetch,
+  /** Varje natt: rensa loggposter äldre än 45 dagar och utgångna sessioner. */
+  async scheduled(_event, env) {
+    await env.DB.batch([
+      // Marginal på en timme mot databasens spärr, som vägrar ta bort poster yngre än 45 dagar.
+      env.DB.prepare("DELETE FROM audit_log WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)").bind(
+        `-${LOG_DAYS * 24 + 1} hours`,
+      ),
+      env.DB.prepare('DELETE FROM sessions WHERE expires_at < ?').bind(new Date().toISOString()),
+    ]);
+  },
+} satisfies ExportedHandler<Bindings>;

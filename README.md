@@ -31,6 +31,21 @@ Körs helt på Cloudflare: en Worker (API, `src/index.ts`) och en D1-databas (SQ
 
 Inloggning sker med e-post och lösenord. Inga mejl skickas från appen. Admin skickar inbjudningslänken själv, via SMS eller mejl (knappen "Dela" på mobilen).
 
+## Händelselogg
+
+- **Vad loggas:**
+  - Inloggningar, även misslyckade och spärrade konton.
+  - Utlåning och bokningar.
+  - Ändringar av medlemmar, platser och kön.
+  - Försök att göra något man saknar behörighet till.
+- **Vad som sparas:** tid, vem och vad. IP-adress sparas bara för inloggningshändelser. Telefonnummer sparas inte.
+- **Var den syns:** admin ser loggen under *Admin → Logg* och kan filtrera och söka.
+- **Loggen kan inte ändras:**
+  - Det finns inget API för att ändra eller ta bort poster.
+  - Databasen har spärrar (triggers) mot ändringar, och mot borttagning av poster yngre än 45 dagar.
+- **Rensning:** ett schemalagt jobb tar bort poster äldre än 45 dagar varje natt.
+- **Undantag:** den som har åtkomst till Cloudflare-kontot kan fortfarande ändra databasen direkt.
+
 ## Säkerhet
 
 - **Inloggning:**

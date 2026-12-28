@@ -485,12 +485,12 @@ async function viewProfile() {
 // ---------------------------------------------------------------------------
 
 function adminLayout(active, content) {
-  const titles = { spots: 'Platser', users: 'Medlemmar', queue: 'Parkeringskö' };
+  const titles = { spots: 'Platser', users: 'Medlemmar', queue: 'Parkeringskö', log: 'Logg' };
   const t = (href, key, label) => `<a href="${href}" ${active === key ? 'aria-current="page"' : ''}>${label}</a>`;
   return layout(
     'admin',
     `<h1 class="visually-hidden">Administration – ${titles[active]}</h1>
-    <nav class="subtabs" aria-label="Administration">${t('#/admin/platser', 'spots', 'Platser')}${t('#/admin/medlemmar', 'users', 'Medlemmar')}${t('#/admin/ko', 'queue', 'Kö')}</nav>${content}`,
+    <nav class="subtabs" aria-label="Administration">${t('#/admin/platser', 'spots', 'Platser')}${t('#/admin/medlemmar', 'users', 'Medlemmar')}${t('#/admin/ko', 'queue', 'Kö')}${t('#/admin/logg', 'log', 'Logg')}</nav>${content}`,
   );
 }
 
@@ -687,11 +687,94 @@ async function viewAdminQueue() {
   );
 }
 
+const LOG_CATEGORIES = [
+  ['', 'Alla händelser'],
+  ['auth', 'Inloggning'],
+  ['account', 'Konton'],
+  ['offer', 'Utlåning'],
+  ['booking', 'Bokningar'],
+  ['member', 'Medlemmar'],
+  ['spot', 'Platser'],
+  ['queue', 'Kö'],
+  ['security', 'Säkerhet'],
+];
+const LOG_ACTIONS = {
+  'auth.setup': 'Appen installerad',
+  'auth.login': 'Loggade in',
+  'auth.login_failed': 'Misslyckad inloggning',
+  'auth.locked': 'Konto spärrat',
+  'auth.logout': 'Loggade ut',
+  'auth.reset_requested': 'Bad om nytt lösenord',
+  'auth.password_set': 'Valde lösenord via länk',
+  'account.profile': 'Ändrade sina uppgifter',
+  'account.password': 'Bytte lösenord',
+  'offer.create': 'Lånade ut plats',
+  'offer.delete': 'Tog bort utlåning',
+  'booking.create': 'Bokade plats',
+  'booking.cancel': 'Avbokade',
+  'booking.auto_cancel': 'Automatisk avbokning',
+  'member.create': 'Lade till medlem',
+  'member.update': 'Ändrade medlem',
+  'member.delete': 'Tog bort medlem',
+  'member.invite': 'Skickade länk',
+  'spot.create': 'Lade till platser',
+  'spot.update': 'Ändrade plats',
+  'spot.delete': 'Tog bort plats',
+  'queue.add': 'Ställde i kön',
+  'queue.move': 'Flyttade i kön',
+  'queue.remove': 'Tog bort ur kön',
+  'queue.assign': 'Tilldelade plats från kön',
+  'security.denied': 'Nekad åtgärd',
+};
+const LOG_WARN = new Set(['auth.login_failed', 'auth.locked', 'security.denied']);
+let logFilter = { kat: '', q: '', limit: 100 };
+
+const stockholm = (iso, opts) => new Date(iso).toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm', ...opts });
+
+async function viewAdminLog() {
+  const p = new URLSearchParams({ limit: logFilter.limit });
+  if (logFilter.kat) p.set('kat', logFilter.kat);
+  if (logFilter.q) p.set('q', logFilter.q);
+  const { entries, more, days } = await api(`/admin/log?${p}`);
+  let day = '';
+  const rows = entries
+    .map((e) => {
+      const d = stockholm(e.at, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+      const heading = d !== day ? `</ol><h2 class="log-day">${esc(d)}</h2><ol class="plain log">` : '';
+      day = d;
+      const warn = LOG_WARN.has(e.action);
+      return `${heading}<li class="log-entry${warn ? ' warn' : ''}">
+        <time datetime="${esc(e.at)}">${esc(stockholm(e.at, { hour: '2-digit', minute: '2-digit' }))}</time>
+        <div>
+          <strong>${warn ? '<span class="visually-hidden">Varning: </span>' : ''}${esc(LOG_ACTIONS[e.action] ?? e.action)}</strong>
+          <span class="muted"> · ${esc(e.actor_name ?? 'okänd')}</span>
+          ${e.details ? `<div class="small">${esc(e.details)}</div>` : ''}
+          ${e.ip ? `<div class="small muted">IP ${esc(e.ip)}</div>` : ''}
+        </div>
+      </li>`;
+    })
+    .join('');
+  return adminLayout(
+    'log',
+    `<form data-form="logFilter" class="card stack" role="search" aria-label="Filtrera loggen">
+      ${select('Visa', 'kat', LOG_CATEGORIES, logFilter.kat)}
+      ${field('Sök namn, plats, regnummer eller IP', 'q', { type: 'search', value: logFilter.q, attrs: 'maxlength="100"' })}
+      <button type="submit" class="btn block">Filtrera</button>
+    </form>
+    <p class="small muted">Loggen visar vad som hänt i appen de senaste ${days} dagarna. Den kan inte ändras, och äldre händelser rensas automatiskt.</p>
+    ${entries.length ? `<ol class="plain log">${rows}</ol>`.replace('<ol class="plain log"></ol>', '') : '<p class="card empty">Inga händelser.</p>'}
+    ${more ? '<button class="btn block" data-action="moreLog">Visa äldre händelser</button>' : ''}`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Formulär och knappar
 // ---------------------------------------------------------------------------
 
 const forms = {
+  logFilter(d) {
+    logFilter = { kat: d.kat ?? '', q: (d.q ?? '').trim(), limit: 100 };
+  },
   async forgot(d) {
     await api('/forgot', { method: 'POST', body: d, redirectOn401: false });
     forgotSentTo = d.email;
@@ -762,6 +845,9 @@ const forms = {
 };
 
 const actions = {
+  moreLog() {
+    logFilter.limit = Math.min(logFilter.limit + 200, 1000);
+  },
   selectAll(_, el) {
     el.select();
     return false;
@@ -910,6 +996,7 @@ const routes = [
   [/^#\/admin\/platser$/, viewAdminSpots, { admin: true }],
   [/^#\/admin\/medlemmar$/, viewAdminUsers, { admin: true }],
   [/^#\/admin\/ko$/, viewAdminQueue, { admin: true }],
+  [/^#\/admin\/logg$/, viewAdminLog, { admin: true }],
 ];
 
 let routing = 0;
