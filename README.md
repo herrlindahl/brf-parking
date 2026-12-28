@@ -15,7 +15,14 @@ Körs helt på Cloudflare: en Worker (API, `src/index.ts`) och en D1-databas (SQ
 **Admin** (fliken Admin)
 - **Platser:** lägg upp platser (t.ex. `1-40, G1-G5, 45`), ändra nummer/beskrivning och koppla en innehavare.
 - **Medlemmar:** lägg till medlemmar, få en inbjudningslänk (gäller 14 dagar), skapa länk för nytt lösenord, ändra roll och ta bort.
-- **Kö:** ställ medlemmar i kö, ändra ordning, ta bort och tilldela en ledig plats (medlemmen lämnar då kön automatiskt).
+- **Kö:** ställ medlemmar i kö, ändra ordning, ta bort och tilldela en ledig plats (medlemmen och andra i samma lägenhet lämnar då kön automatiskt).
+- **En plats per lägenhet:**
+  - Medlemmar med samma lägenhetsnummer räknas som ett hushåll. Stora/små bokstäver och mellanslag spelar ingen roll.
+  - Ett hushåll kan ha en plats och en köplats. Har lägenheten redan en plats kan ingen mer i lägenheten ställas i kön.
+  - **Extra plats:** när kön är tom kan admin tilldela en lägenhet en extra plats direkt under Platser, så att alla platser kan hyras ut. Det noteras i loggen.
+  - När någon står i kön igen visar köfliken vilka lägenheter som har mer än en plats.
+  - En plats kan alltid flyttas mellan personer i samma lägenhet.
+  - Medlemmar utan lägenhet räknas var för sig.
 
 **Tillgänglighet** (samma modell som Storudden Online)
 - Varje användare väljer under Profil → *Visning och tillgänglighet*:

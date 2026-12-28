@@ -484,6 +484,23 @@ async function viewProfile() {
 // Vyer: admin
 // ---------------------------------------------------------------------------
 
+/**
+ * En plats och en köplats per lägenhet. Hushåll = medlemmar med samma lägenhet
+ * (utan hänsyn till skiftläge/mellanslag); utan lägenhet räknas personen för sig.
+ */
+const aptKey = (a) => (a ?? '').trim().toLowerCase();
+function households(users) {
+  const byKey = new Map();
+  for (const u of users) {
+    const key = aptKey(u.apartment) || `#${u.id}`;
+    const h = byKey.get(key) ?? { apartment: u.apartment, spots: [], queued: null };
+    if (u.spots) h.spots.push(...u.spots.split(', '));
+    if (u.queue_pos) h.queued = u.name;
+    byKey.set(key, h);
+  }
+  return (u) => byKey.get(aptKey(u.apartment) || `#${u.id}`);
+}
+
 function adminLayout(active, content) {
   const titles = { spots: 'Platser', users: 'Medlemmar', queue: 'Parkeringskö', log: 'Logg' };
   const t = (href, key, label) => `<a href="${href}" ${active === key ? 'aria-current="page"' : ''}>${label}</a>`;
@@ -497,7 +514,15 @@ function adminLayout(active, content) {
 async function viewAdminSpots() {
   const [spots, users] = await Promise.all([api('/admin/spots'), api('/admin/users')]);
   const free = spots.filter((s) => !s.user_id).length;
-  const userOpts = [['', '– Ledig –'], ...users.map((u) => [u.id, `${u.name}${u.apartment ? ` (${u.apartment})` : ''}`])];
+  const home = households(users);
+  const queueLength = users.filter((u) => u.queue_pos).length;
+  const userOpts = (spot) => [
+    ['', '– Ledig –'],
+    ...users.map((u) => {
+      const others = home(u).spots.filter((n) => n !== spot.number);
+      return [u.id, `${u.name}${u.apartment ? ` (${u.apartment})` : ''}${others.length && u.id !== spot.user_id ? ` – har redan plats ${others.join(', ')}` : ''}`];
+    }),
+  ];
   return adminLayout(
     'spots',
     `<div class="stats">
@@ -539,7 +564,8 @@ async function viewAdminSpots() {
               ${checkbox('♿', 'Handikappplats', 'accessible', s.accessible)}
               ${checkbox('⚡', 'Laddplats', 'charger', s.charger)}
             </div>
-            ${select('Innehavare', 'user_id', userOpts, s.user_id)}
+            ${select('Innehavare', 'user_id', userOpts(s), s.user_id)}
+            <small class="muted">En plats per lägenhet. ${queueLength ? `En extra plats kan inte tilldelas så länge någon står i kön (${queueLength} st).` : 'Kön är tom, så en lägenhet kan få en extra plats.'}</small>
             <div class="row-between">
               <button type="submit" class="btn primary">Spara</button>
               <button type="button" class="link danger" data-action="deleteSpot" data-id="${s.id}" data-confirm="Ta bort plats ${esc(s.number)}? Utlåningar och bokningar för platsen försvinner också.">Ta bort plats</button>
@@ -575,6 +601,7 @@ function inviteBox() {
 
 async function viewAdminUsers() {
   const users = await api('/admin/users');
+  const home = households(users);
   const roleOpts = [['member', 'Medlem'], ['admin', 'Administratör']];
   return adminLayout(
     'users',
@@ -606,6 +633,8 @@ async function viewAdminUsers() {
                 ${u.role === 'admin' ? '<span class="tag">Admin</span>' : ''}
                 ${u.spots ? `<span class="tag ok">Plats ${esc(u.spots)}</span>` : ''}
                 ${u.queue_pos ? `<span class="tag">Kö #${u.queue_pos}</span>` : ''}
+                ${!u.spots && home(u).spots.length ? `<span class="tag">Lägenheten har plats ${esc(home(u).spots.join(', '))}</span>` : ''}
+                ${!u.queue_pos && !home(u).spots.length && home(u).queued ? `<span class="tag">${esc(home(u).queued)} står i kön</span>` : ''}
                 ${u.active ? '' : '<span class="tag warn">Ej aktiverad</span>'}
               </div>
             </div>
@@ -623,7 +652,7 @@ async function viewAdminUsers() {
             <div class="actions">
               <button type="button" class="btn small" data-action="invite" data-send="1" data-id="${u.id}" data-name="${esc(u.name)}">${u.active ? 'Mejla länk för nytt lösenord' : 'Mejla inbjudan'}</button>
               <button type="button" class="btn small" data-action="invite" data-id="${u.id}" data-name="${esc(u.name)}">Visa länk att dela</button>
-              ${!u.queue_pos && !u.spots ? `<button type="button" class="btn small" data-action="enqueue" data-id="${u.id}">Ställ i kö</button>` : ''}
+              ${!home(u).spots.length && !home(u).queued ? `<button type="button" class="btn small" data-action="enqueue" data-id="${u.id}">Ställ i kö</button>` : ''}
               ${u.id === me.user.id ? '' : `<button type="button" class="link danger small" data-action="deleteUser" data-id="${u.id}" data-confirm="Ta bort ${esc(u.name)}? Medlemmens plats blir ledig och bokningar tas bort.">Ta bort</button>`}
             </div>
           </form>
@@ -637,7 +666,10 @@ async function viewAdminUsers() {
 async function viewAdminQueue() {
   const [queue, spots, users] = await Promise.all([api('/admin/queue'), api('/admin/spots'), api('/admin/users')]);
   const free = spots.filter((s) => !s.user_id);
-  const candidates = users.filter((u) => !u.queue_pos && !u.spots);
+  const home = households(users);
+  const candidates = users.filter((u) => !home(u).spots.length && !home(u).queued);
+  // Lägenheter med extra plats (tilldelad när kön var tom) – värt att se över när kön inte är tom
+  const extras = [...new Set(users.filter((u) => home(u).spots.length > 1).map((u) => home(u)))];
   return adminLayout(
     'queue',
     `<div class="stats">
@@ -653,7 +685,15 @@ async function viewAdminQueue() {
       </form>`
         : ''
     }
+    ${
+      queue.length && extras.length
+        ? `<div class="card notice" role="note"><h2>Lägenheter med mer än en plats</h2>
+        <p class="small">Det är en plats per lägenhet. De här fick en extra plats när kön var tom. Nu när någon står i kön kan det vara dags att se över dem.</p>
+        <ul class="small">${extras.map((h) => `<li>${h.apartment ? `Lägenhet ${esc(h.apartment)}` : 'Utan lägenhet'}: plats ${esc(h.spots.join(', '))}</li>`).join('')}</ul></div>`
+        : ''
+    }
     ${queue.length ? '' : '<p class="muted center">Kön är tom.</p>'}
+    <p class="small muted">En plats och en köplats per lägenhet. Medlemmar vars lägenhet redan har plats eller står i kön kan inte ställas i kön.</p>
     <ol class="plain list queue">
       ${queue
         .map(

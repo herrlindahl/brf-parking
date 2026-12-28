@@ -959,6 +959,8 @@ app.post('/api/admin/users', async (c) => {
   const phone = vPhone(b.phone, false);
   const apartment = optStr(b.apartment, 'Lägenhet', 50);
   const role = vRole(b.role);
+  const queued = b.queue === true || b.queue === 'on';
+  if (queued) await assertMayQueue(c, null, apartment);
   let id: number;
   try {
     const res = await run(
@@ -975,7 +977,6 @@ app.post('/api/admin/users', async (c) => {
     if (isUniqueError(e)) fail(409, 'Det finns redan en medlem med den e-postadressen');
     throw e;
   }
-  const queued = b.queue === true || b.queue === 'on';
   if (queued) await addToQueue(c, id!);
   const inviteUrl = await newInvite(c, id!);
   const hours = INVITE_HOURS;
@@ -1003,8 +1004,18 @@ app.put('/api/admin/users/:id', async (c) => {
     apartment: optStr(b.apartment, 'Lägenhet', 50) ?? null,
     role,
   };
-  const before = await first<typeof next>(c, 'SELECT name, email, phone, apartment, role FROM users WHERE id = ?', id);
+  const before = await first<typeof next & { in_queue: number }>(
+    c,
+    'SELECT name, email, phone, apartment, role, EXISTS (SELECT 1 FROM queue WHERE user_id = users.id) AS in_queue FROM users WHERE id = ?',
+    id,
+  );
   if (!before) fail(404, 'Medlemmen finns inte');
+  if (before!.in_queue && aptKey(before!.apartment) !== aptKey(next.apartment) && aptKey(next.apartment)) {
+    const h = await household(c, null, next.apartment);
+    if (h.spots) {
+      fail(409, `Lägenhet ${next.apartment} har redan plats ${h.spots}. Ta först bort ${before!.name} ur kön.`);
+    }
+  }
   try {
     await run(
       c,
@@ -1162,9 +1173,10 @@ app.put('/api/admin/spots/:id', async (c) => {
     accessible: number;
     charger: number;
     holder: string | null;
+    holder_apartment: string | null;
   }>(
     c,
-    `SELECT s.user_id, s.number, s.description, s.accessible, s.charger, u.name AS holder
+    `SELECT s.user_id, s.number, s.description, s.accessible, s.charger, u.name AS holder, u.apartment AS holder_apartment
        FROM spots s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?`,
     id,
   );
@@ -1174,8 +1186,27 @@ app.put('/api/admin/spots/:id', async (c) => {
       'UPDATE spots SET number = ?, description = ?, accessible = ?, charger = ?, user_id = ? WHERE id = ?',
     ).bind(number, description, vFlag(b.accessible), vFlag(b.charger), userId, id),
   ];
-  // Den som får en plats lämnar kön
-  if (userId) stmts.push(c.env.DB.prepare('DELETE FROM queue WHERE user_id = ?').bind(userId));
+  // En plats per lägenhet. En extra plats får bara tilldelas när ingen står i kön.
+  let extra = '';
+  if (userId && userId !== before!.user_id) {
+    const holder = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
+    if (!holder) fail(404, 'Medlemmen finns inte');
+    const h = await household(c, userId, holder!.apartment, id);
+    // Flyttas platsen inom samma lägenhet ökar inte lägenhetens antal platser.
+    const sameHousehold = !!aptKey(before!.holder_apartment) && aptKey(before!.holder_apartment) === aptKey(holder!.apartment);
+    if (h.spots && !sameHousehold) {
+      const q = await first<{ n: number }>(c, 'SELECT COUNT(*) AS n FROM queue');
+      if (q!.n > 0) {
+        fail(
+          409,
+          `${householdLabel(holder!.apartment)} har redan plats ${h.spots}. Det är en plats per lägenhet – ` +
+            `en extra plats kan bara tilldelas när kön är tom (nu står ${q!.n} i kön).`,
+        );
+      }
+      extra = ` (extra plats – lägenheten har redan ${h.spots}, kön var tom)`;
+    }
+    stmts.push(leaveQueueStmt(c, userId, holder!.apartment));
+  }
   try {
     const [res] = await c.env.DB.batch(stmts);
     if (!res.meta.changes) fail(404, 'Platsen finns inte');
@@ -1190,7 +1221,7 @@ app.put('/api/admin/spots/:id', async (c) => {
   if (!!before!.charger !== !!vFlag(b.charger)) changes.push(vFlag(b.charger) ? 'fick laddning' : 'utan laddning');
   if (before!.user_id !== userId) {
     const holder = userId ? (await first<{ name: string }>(c, 'SELECT name FROM users WHERE id = ?', userId))?.name : null;
-    changes.push(`innehavare ${before!.holder ?? 'ingen'} → ${holder ?? 'ingen (ledig)'}`);
+    changes.push(`innehavare ${before!.holder ?? 'ingen'} → ${holder ?? 'ingen (ledig)'}${extra}`);
   }
   if (changes.length) await audit(c, 'spot.update', `Plats ${before!.number}: ${changes.join(', ')}`);
   if (before!.user_id !== userId) await dropStaleOffers(c, id, userId);
@@ -1210,6 +1241,51 @@ app.delete('/api/admin/spots/:id', async (c) => {
 });
 
 // --- Admin: kö -------------------------------------------------------------
+
+// Regel: en parkeringsplats per lägenhet. Medlemmar med samma lägenhet (utan hänsyn till
+// skiftläge och mellanslag) räknas som ett hushåll. Saknas lägenhet gäller regeln per person.
+const aptKey = (apartment: string | null | undefined) => apartment?.trim().toLowerCase() || null;
+
+/** Platser som hushållet har och vem i hushållet som står i kön. */
+async function household(c: C, userId: number | null, apartment: string | null, excludeSpotId = 0) {
+  const apt = aptKey(apartment);
+  const r = await first<{ spots: string | null; queued: string | null }>(
+    c,
+    `SELECT
+       (SELECT group_concat(s.number, ', ') FROM spots s JOIN users h ON h.id = s.user_id
+         WHERE s.id != ? AND (h.id = ? OR lower(trim(h.apartment)) = ?)) AS spots,
+       (SELECT h.name FROM queue q JOIN users h ON h.id = q.user_id
+         WHERE h.id = ? OR lower(trim(h.apartment)) = ?) AS queued`,
+    excludeSpotId,
+    userId,
+    apt,
+    userId,
+    apt,
+  );
+  return { spots: r?.spots ?? null, queued: r?.queued ?? null };
+}
+
+const householdLabel = (apartment: string | null) => (apartment ? `Lägenhet ${apartment}` : 'Medlemmen');
+
+/** Stoppar köplats om hushållet redan har en plats eller redan står i kön. */
+async function assertMayQueue(c: C, userId: number | null, apartment: string | null) {
+  const h = await household(c, userId, apartment);
+  if (h.spots) {
+    fail(
+      409,
+      `${householdLabel(apartment)} har redan plats ${h.spots}. Det är en plats per lägenhet, så ingen mer i lägenheten kan ställas i kön. ` +
+        'Är kön tom kan en extra plats tilldelas direkt under Platser.',
+    );
+  }
+  if (h.queued) fail(409, `${h.queued} ${apartment ? `i lägenhet ${apartment} ` : ''}står redan i kön. Det är en köplats per lägenhet.`);
+}
+
+/** Den som får en plats lämnar kön – liksom alla andra i samma lägenhet. */
+const leaveQueueStmt = (c: C, userId: number, apartment: string | null) =>
+  c.env.DB.prepare('DELETE FROM queue WHERE user_id IN (SELECT id FROM users WHERE id = ? OR lower(trim(apartment)) = ?)').bind(
+    userId,
+    aptKey(apartment),
+  );
 
 async function addToQueue(c: C, userId: number) {
   try {
@@ -1239,6 +1315,7 @@ app.post('/api/admin/queue', async (c) => {
   const userId = vId(b.user_id, 'medlem');
   const u = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
   if (!u) fail(404, 'Medlemmen finns inte');
+  await assertMayQueue(c, userId, u!.apartment);
   await addToQueue(c, userId);
   await audit(c, 'queue.add', `${who(u!.name, u!.apartment)} ställd sist i kön`);
   return c.json({ ok: true });
@@ -1280,9 +1357,13 @@ app.post('/api/admin/queue/:userId/assign', async (c) => {
   const userId = vId(c.req.param('userId'));
   const b = await readBody(c);
   const spotId = vId(b.spot_id, 'plats');
+  const holder = await first<{ apartment: string | null }>(c, 'SELECT apartment FROM users WHERE id = ?', userId);
+  if (!holder) fail(404, 'Medlemmen finns inte');
+  const h = await household(c, userId, holder!.apartment);
+  if (h.spots) fail(409, `${householdLabel(holder!.apartment)} har redan plats ${h.spots}. Ta bort medlemmen ur kön i stället.`);
   const res = await run(c, 'UPDATE spots SET user_id = ? WHERE id = ? AND user_id IS NULL', userId, spotId);
   if (!res.meta.changes) fail(409, 'Platsen är inte ledig');
-  await run(c, 'DELETE FROM queue WHERE user_id = ?', userId);
+  await leaveQueueStmt(c, userId, holder!.apartment).run();
   const info = await first<{ name: string; apartment: string | null; number: string }>(
     c,
     'SELECT u.name, u.apartment, s.number FROM users u, spots s WHERE u.id = ? AND s.id = ?',
