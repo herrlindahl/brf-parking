@@ -59,6 +59,12 @@ Inloggning sker med e-post och lösenord. Inga mejl skickas från appen. Admin s
   - Databasen `brf-parking-eu` är skapad med D1-jurisdiktionen `eu`, så den körs och lagras bara inom EU.
   - Jurisdiktionen kan inte ändras i efterhand.
   - Cloudflare krypterar lagrad data på disknivå, och all trafik går över TLS.
+- **Kryptering i appen:**
+  - Telefonnummer, på medlemmar och bokningar, och lägenhet lagras krypterade med AES-256-GCM (`src/fields.ts`).
+  - Nyckeln är hemligheten `DATA_KEY` i Cloudflare. **Förvaras den inte säkert går datan inte att läsa om nyckeln försvinner.** Spara den i föreningens lösenordshanterare.
+  - Lägenheter jämförs med en HMAC-nyckel (`apartment_key`), så att regeln om en plats per lägenhet fungerar utan klartext.
+  - Lösenord lagras som saltade PBKDF2-SHA256-hashar med 100 000 varv, det högsta Workers tillåter.
+  - Namn, e-post och regnummer lagras okrypterade: e-post behövs för inloggning, och regnummer behövs för sökning i loggen.
 - **Lagringstid:** ett nattligt jobb (`scheduled` i `src/index.ts`) rensar:
   - bokningar och utlåningar som avslutades för mer än 90 dagar sedan, med telefon och regnummer,
   - loggposter äldre än 45 dagar,
@@ -134,6 +140,9 @@ npm run deploy
 ```
 
 ## Lokal utveckling
+
+`.dev.vars` behöver `DATA_KEY`. Skapa en med `openssl rand -base64 32`.
+
 
 ```sh
 npm install

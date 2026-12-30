@@ -488,7 +488,7 @@ async function viewProfile() {
  * En plats och en köplats per lägenhet. Hushåll = medlemmar med samma lägenhet
  * (utan hänsyn till skiftläge/mellanslag); utan lägenhet räknas personen för sig.
  */
-const aptKey = (a) => (a ?? '').trim().toLowerCase();
+const aptKey = (a) => (a ?? '').toLowerCase().replace(/\s+/g, '');
 function households(users) {
   const byKey = new Map();
   for (const u of users) {

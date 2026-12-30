@@ -1,6 +1,7 @@
 import { Hono, type Context, type Next } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { sendMail, fmtRange, type Mail } from './mail';
+import { encryptField, decryptRows, apartmentKey, normalizeApartment, encryptLegacy } from './fields';
 
 // ---------------------------------------------------------------------------
 // Typer
@@ -10,6 +11,8 @@ type Bindings = {
   DB: D1Database;
   /** Appens fasta adress, används i alla länkar i mejl (aldrig från request-headers). */
   APP_ORIGIN?: string;
+  /** Nyckel för kryptering av telefon och lägenhet (32 byte, base64). Se src/fields.ts. */
+  DATA_KEY?: string;
   SETUP_TOKEN?: string;
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
@@ -267,6 +270,7 @@ const auth = async (c: C, next: Next) => {
     nowIso(),
   );
   if (!user) return fail(401, 'Du är inte inloggad');
+  await decryptRows(c.env, [user], ['phone', 'apartment']);
   c.set('user', user);
   c.set('sessionId', sessionId);
   await next();
@@ -283,7 +287,13 @@ const adminOnly = async (c: C, next: Next) => {
  * - om webbläsaren skickar Origin måste den vara appens egen.
  * Lägger också på säkerhetsheaders och förbjuder cachning av API-svar.
  */
+let legacyEncrypted = false;
+
 const apiGuard = async (c: C, next: Next) => {
+  if (!legacyEncrypted) {
+    await encryptLegacy(c.env);
+    legacyEncrypted = true;
+  }
   if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) {
     const ct = (c.req.header('content-type') ?? '').split(';')[0].trim().toLowerCase();
     if (ct !== 'application/json') fail(415, 'Förväntade JSON');
@@ -347,8 +357,8 @@ async function audit(c: C, action: string, details = '', opts: { actor?: Actor; 
   }
 }
 
-const who = (name: string | null | undefined, apartment?: string | null) =>
-  `${name ?? 'okänd'}${apartment ? ` (lgh ${apartment})` : ''}`;
+// Lägenhet och telefon skrivs aldrig i loggen (de lagras krypterade).
+const who = (name: string | null | undefined, _apartment?: string | null) => name ?? 'okänd';
 
 /** Ny engångslänk för att välja lösenord (inbjudan eller återställning). */
 async function newInvite(c: C, userId: number, hours = INVITE_HOURS): Promise<string> {
@@ -433,7 +443,7 @@ app.post('/api/setup', async (c) => {
      SELECT ?, ?, ?, 'admin', ? WHERE NOT EXISTS (SELECT 1 FROM users)`,
     name,
     email,
-    phone,
+    await encryptField(c.env, phone),
     hash,
   );
   if (!res.meta.changes) fail(409, 'Appen är redan installerad');
@@ -624,6 +634,8 @@ app.get('/api/me', auth, async (c) => {
       t,
     ),
   ]);
+  await decryptRows(c.env, offerBookings as Record<string, unknown>[], ['phone']);
+  await decryptRows(c.env, bookings as Record<string, unknown>[], ['phone', 'owner_phone']);
   return c.json({
     user: u,
     now: t,
@@ -639,7 +651,7 @@ app.put('/api/me', auth, async (c) => {
   const u = c.get('user');
   const name = vName(b.name);
   const phone = vPhone(b.phone, false);
-  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', name, phone, u.id);
+  await run(c, 'UPDATE users SET name = ?, phone = ? WHERE id = ?', name, await encryptField(c.env, phone), u.id);
   const changed = [name !== u.name ? `namn ${u.name} → ${name}` : '', (phone ?? null) !== (u.phone ?? null) ? 'telefonnummer' : '']
     .filter(Boolean)
     .join(', ');
@@ -826,14 +838,14 @@ app.post('/api/bookings', auth, async (c) => {
     u.id,
     start,
     end,
-    phone,
+    await encryptField(c.env, phone),
     reg,
     offerId,
     end,
     start,
   );
   if (!res.meta.changes) fail(409, 'Någon hann boka delar av den tiden. Välj en annan tid.');
-  if (!u.phone) await run(c, 'UPDATE users SET phone = ? WHERE id = ?', phone, u.id);
+  if (!u.phone) await run(c, 'UPDATE users SET phone = ? WHERE id = ?', await encryptField(c.env, phone), u.id);
 
   const owner = await first<{ name: string; email: string; spot_number: string }>(
     c,
@@ -951,7 +963,7 @@ app.get('/api/admin/users', async (c) => {
        FROM users u LEFT JOIN queue q ON q.user_id = u.id
       ORDER BY u.name COLLATE NOCASE`,
   );
-  return c.json(users);
+  return c.json(await decryptRows(c.env, users as Record<string, unknown>[], ['phone', 'apartment']));
 });
 
 app.post('/api/admin/users', async (c) => {
@@ -967,11 +979,12 @@ app.post('/api/admin/users', async (c) => {
   try {
     const res = await run(
       c,
-      'INSERT INTO users (name, email, phone, apartment, role) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO users (name, email, phone, apartment, apartment_key, role) VALUES (?, ?, ?, ?, ?, ?)',
       name,
       email,
-      phone,
-      apartment,
+      await encryptField(c.env, phone),
+      await encryptField(c.env, apartment),
+      await apartmentKey(c.env, apartment),
       role,
     );
     id = res.meta.last_row_id;
@@ -1012,6 +1025,7 @@ app.put('/api/admin/users/:id', async (c) => {
     id,
   );
   if (!before) fail(404, 'Medlemmen finns inte');
+  await decryptRows(c.env, [before!], ['phone', 'apartment']);
   if (before!.in_queue && aptKey(before!.apartment) !== aptKey(next.apartment) && aptKey(next.apartment)) {
     const h = await household(c, null, next.apartment);
     if (h.spots) {
@@ -1021,11 +1035,12 @@ app.put('/api/admin/users/:id', async (c) => {
   try {
     await run(
       c,
-      'UPDATE users SET name = ?, email = ?, phone = ?, apartment = ?, role = ? WHERE id = ?',
+      'UPDATE users SET name = ?, email = ?, phone = ?, apartment = ?, apartment_key = ?, role = ? WHERE id = ?',
       next.name,
       next.email,
-      next.phone,
-      next.apartment,
+      await encryptField(c.env, next.phone),
+      await encryptField(c.env, next.apartment),
+      await apartmentKey(c.env, next.apartment),
       next.role,
       id,
     );
@@ -1036,7 +1051,7 @@ app.put('/api/admin/users/:id', async (c) => {
   const labels = { name: 'namn', email: 'e-post', phone: 'telefon', apartment: 'lägenhet', role: 'roll' } as const;
   const changes = (Object.keys(labels) as (keyof typeof labels)[])
     .filter((k) => (before![k] ?? null) !== next[k])
-    .map((k) => (k === 'phone' ? labels[k] : `${labels[k]} ${before![k] ?? '–'} → ${next[k] ?? '–'}`));
+    .map((k) => (k === 'phone' || k === 'apartment' ? labels[k] : `${labels[k]} ${before![k] ?? '–'} → ${next[k] ?? '–'}`));
   if (changes.length) await audit(c, 'member.update', `${before!.name}: ${changes.join(', ')}`);
   return c.json({ ok: true });
 });
@@ -1125,6 +1140,7 @@ app.get('/api/admin/spots', async (c) => {
     `SELECT s.id, s.number, s.description, s.accessible, s.charger, s.user_id, u.name AS user_name, u.apartment AS user_apartment
        FROM spots s LEFT JOIN users u ON u.id = s.user_id`,
   );
+  await decryptRows(c.env, spots, ['user_apartment' as never]);
   spots.sort((a, b) => a.number.localeCompare(b.number, 'sv', { numeric: true }));
   return c.json(spots);
 });
@@ -1183,6 +1199,7 @@ app.put('/api/admin/spots/:id', async (c) => {
     id,
   );
   if (!before) fail(404, 'Platsen finns inte');
+  await decryptRows(c.env, [before!], ['holder_apartment']);
   const stmts = [
     c.env.DB.prepare(
       'UPDATE spots SET number = ?, description = ?, accessible = ?, charger = ?, user_id = ? WHERE id = ?',
@@ -1193,6 +1210,7 @@ app.put('/api/admin/spots/:id', async (c) => {
   if (userId && userId !== before!.user_id) {
     const holder = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
     if (!holder) fail(404, 'Medlemmen finns inte');
+    await decryptRows(c.env, [holder!], ['apartment']);
     const h = await household(c, userId, holder!.apartment, id);
     // Flyttas platsen inom samma lägenhet ökar inte lägenhetens antal platser.
     const sameHousehold = !!aptKey(before!.holder_apartment) && aptKey(before!.holder_apartment) === aptKey(holder!.apartment);
@@ -1207,7 +1225,7 @@ app.put('/api/admin/spots/:id', async (c) => {
       }
       extra = ` (extra plats – lägenheten har redan ${h.spots}, kön var tom)`;
     }
-    stmts.push(leaveQueueStmt(c, userId, holder!.apartment));
+    stmts.push(await leaveQueueStmt(c, userId, holder!.apartment));
   }
   try {
     const [res] = await c.env.DB.batch(stmts);
@@ -1246,18 +1264,18 @@ app.delete('/api/admin/spots/:id', async (c) => {
 
 // Regel: en parkeringsplats per lägenhet. Medlemmar med samma lägenhet (utan hänsyn till
 // skiftläge och mellanslag) räknas som ett hushåll. Saknas lägenhet gäller regeln per person.
-const aptKey = (apartment: string | null | undefined) => apartment?.trim().toLowerCase() || null;
+const aptKey = normalizeApartment;
 
 /** Platser som hushållet har och vem i hushållet som står i kön. */
 async function household(c: C, userId: number | null, apartment: string | null, excludeSpotId = 0) {
-  const apt = aptKey(apartment);
+  const apt = await apartmentKey(c.env, apartment);
   const r = await first<{ spots: string | null; queued: string | null }>(
     c,
     `SELECT
        (SELECT group_concat(s.number, ', ') FROM spots s JOIN users h ON h.id = s.user_id
-         WHERE s.id != ? AND (h.id = ? OR lower(trim(h.apartment)) = ?)) AS spots,
+         WHERE s.id != ? AND (h.id = ? OR h.apartment_key = ?)) AS spots,
        (SELECT h.name FROM queue q JOIN users h ON h.id = q.user_id
-         WHERE h.id = ? OR lower(trim(h.apartment)) = ?) AS queued`,
+         WHERE h.id = ? OR h.apartment_key = ?) AS queued`,
     excludeSpotId,
     userId,
     apt,
@@ -1283,10 +1301,10 @@ async function assertMayQueue(c: C, userId: number | null, apartment: string | n
 }
 
 /** Den som får en plats lämnar kön – liksom alla andra i samma lägenhet. */
-const leaveQueueStmt = (c: C, userId: number, apartment: string | null) =>
-  c.env.DB.prepare('DELETE FROM queue WHERE user_id IN (SELECT id FROM users WHERE id = ? OR lower(trim(apartment)) = ?)').bind(
+const leaveQueueStmt = async (c: C, userId: number, apartment: string | null) =>
+  c.env.DB.prepare('DELETE FROM queue WHERE user_id IN (SELECT id FROM users WHERE id = ? OR apartment_key = ?)').bind(
     userId,
-    aptKey(apartment),
+    await apartmentKey(c.env, apartment),
   );
 
 async function addToQueue(c: C, userId: number) {
@@ -1309,7 +1327,7 @@ app.get('/api/admin/queue', async (c) => {
        FROM queue q JOIN users u ON u.id = q.user_id
       ORDER BY q.position`,
   );
-  return c.json(q);
+  return c.json(await decryptRows(c.env, q as Record<string, unknown>[], ['phone', 'apartment']));
 });
 
 app.post('/api/admin/queue', async (c) => {
@@ -1317,6 +1335,7 @@ app.post('/api/admin/queue', async (c) => {
   const userId = vId(b.user_id, 'medlem');
   const u = await first<{ name: string; apartment: string | null }>(c, 'SELECT name, apartment FROM users WHERE id = ?', userId);
   if (!u) fail(404, 'Medlemmen finns inte');
+  await decryptRows(c.env, [u!], ['apartment']);
   await assertMayQueue(c, userId, u!.apartment);
   await addToQueue(c, userId);
   await audit(c, 'queue.add', `${who(u!.name, u!.apartment)} ställd sist i kön`);
@@ -1361,11 +1380,12 @@ app.post('/api/admin/queue/:userId/assign', async (c) => {
   const spotId = vId(b.spot_id, 'plats');
   const holder = await first<{ apartment: string | null }>(c, 'SELECT apartment FROM users WHERE id = ?', userId);
   if (!holder) fail(404, 'Medlemmen finns inte');
+  await decryptRows(c.env, [holder!], ['apartment']);
   const h = await household(c, userId, holder!.apartment);
   if (h.spots) fail(409, `${householdLabel(holder!.apartment)} har redan plats ${h.spots}. Ta bort medlemmen ur kön i stället.`);
   const res = await run(c, 'UPDATE spots SET user_id = ? WHERE id = ? AND user_id IS NULL', userId, spotId);
   if (!res.meta.changes) fail(409, 'Platsen är inte ledig');
-  await leaveQueueStmt(c, userId, holder!.apartment).run();
+  await (await leaveQueueStmt(c, userId, holder!.apartment)).run();
   const info = await first<{ name: string; apartment: string | null; number: string }>(
     c,
     'SELECT u.name, u.apartment, s.number FROM users u, spots s WHERE u.id = ? AND s.id = ?',
@@ -1418,6 +1438,7 @@ export default {
    * - utgångna sessioner och engångslänkar.
    */
   async scheduled(_event, env) {
+    await encryptLegacy(env);
     const bookingCutoff = nowHour(new Date(Date.now() - BOOKING_DAYS * 86_400_000));
     const [bookings, offers] = await env.DB.batch([
       env.DB.prepare('DELETE FROM bookings WHERE end_at < ?').bind(bookingCutoff),
