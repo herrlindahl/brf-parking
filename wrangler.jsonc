@@ -11,8 +11,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "brf-parking",
-      "database_id": "69b42ad3-e0f7-4720-9e5f-a692b6a2309c",
+      "database_name": "brf-parking-eu",
+      "database_id": "760df6cc-f472-4af0-84ba-4ddece8a94d3",
       "migrations_dir": "migrations"
     }
   ],

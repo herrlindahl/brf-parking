@@ -53,6 +53,18 @@ Inloggning sker med e-post och lösenord. Inga mejl skickas från appen. Admin s
 - **Rensning:** ett schemalagt jobb tar bort poster äldre än 45 dagar varje natt.
 - **Undantag:** den som har åtkomst till Cloudflare-kontot kan fortfarande ändra databasen direkt.
 
+## Personuppgifter (GDPR)
+
+- **Lagringsplats:**
+  - Databasen `brf-parking-eu` är skapad med D1-jurisdiktionen `eu`, så den körs och lagras bara inom EU.
+  - Jurisdiktionen kan inte ändras i efterhand.
+  - Cloudflare krypterar lagrad data på disknivå, och all trafik går över TLS.
+- **Lagringstid:** ett nattligt jobb (`scheduled` i `src/index.ts`) rensar:
+  - bokningar och utlåningar som avslutades för mer än 90 dagar sedan, med telefon och regnummer,
+  - loggposter äldre än 45 dagar,
+  - utgångna sessioner och engångslänkar.
+- **Personuppgiftsbiträden:** Cloudflare (drift och databas) och Resend (e-post).
+
 ## Säkerhet
 
 - **Inloggning:**
@@ -132,6 +144,6 @@ npm run dev                    # http://localhost:8787, installationskod: lokal-
 ## Backup
 
 ```sh
-npx wrangler d1 export brf-parking --remote --output backup.sql
+npx wrangler d1 export brf-parking-eu --remote --output backup.sql
 ```
 D1 har dessutom inbyggd Time Travel (återställning upp till 30 dagar bakåt).

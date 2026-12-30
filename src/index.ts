@@ -57,6 +57,8 @@ const MAX_FAILED_LOGINS = 10;
 const LOCKOUT_MIN = 15;
 const MAX_UPCOMING_BOOKINGS = 5;
 const LOG_DAYS = 45;
+/** Avslutade bokningar och utlåningar (med telefon och regnummer) sparas så här länge. */
+const BOOKING_DAYS = 90;
 const LOG_PAGE_MAX = 1000;
 const PBKDF2_ITER = 100_000; // max som Workers tillåter
 const MAX_OFFER_HOURS = 366 * 24;
@@ -118,9 +120,9 @@ const nowIso = () => new Date().toISOString();
  * Tider lagras som svensk lokal tid med hela timmar: "YYYY-MM-DDTHH:00".
  * Strängarna sorteras och jämförs korrekt som text. Slut-tiden är exklusiv.
  */
-function nowHour(): string {
+function nowHour(at = new Date()): string {
   // sv-SE ger "2026-12-28 22:15:03"
-  const s = new Date().toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm', hour12: false });
+  const s = at.toLocaleString('sv-SE', { timeZone: 'Europe/Stockholm', hour12: false });
   return `${s.slice(0, 10)}T${s.slice(11, 13)}:00`;
 }
 
@@ -1377,7 +1379,7 @@ app.post('/api/admin/queue/:userId/assign', async (c) => {
 
 // --- Admin: logg (bara läsning – det finns inget API för att ändra eller ta bort) ---
 
-const LOG_CATEGORIES = ['auth', 'account', 'offer', 'booking', 'member', 'spot', 'queue', 'security'] as const;
+const LOG_CATEGORIES = ['auth', 'account', 'offer', 'booking', 'member', 'spot', 'queue', 'security', 'system'] as const;
 
 app.get('/api/admin/log', async (c) => {
   const cat = c.req.query('kat') ?? '';
@@ -1409,8 +1411,32 @@ app.get('/api/admin/log', async (c) => {
 
 export default {
   fetch: app.fetch,
-  /** Varje natt: rensa loggposter äldre än 45 dagar och utgångna sessioner. */
+  /**
+   * Varje natt (dataminimering enligt GDPR):
+   * - bokningar och utlåningar som tog slut för mer än 90 dagar sedan,
+   * - loggposter äldre än 45 dagar,
+   * - utgångna sessioner och engångslänkar.
+   */
   async scheduled(_event, env) {
+    const bookingCutoff = nowHour(new Date(Date.now() - BOOKING_DAYS * 86_400_000));
+    const [bookings, offers] = await env.DB.batch([
+      env.DB.prepare('DELETE FROM bookings WHERE end_at < ?').bind(bookingCutoff),
+      // Utlåningar tar med sig sina bokningar (ON DELETE CASCADE)
+      env.DB.prepare('DELETE FROM offers WHERE end_at < ?').bind(bookingCutoff),
+      env.DB.prepare('UPDATE users SET invite_hash = NULL, invite_expires = NULL WHERE invite_expires < ?').bind(
+        new Date().toISOString(),
+      ),
+    ]);
+    if (bookings.meta.changes || offers.meta.changes) {
+      await env.DB.prepare(
+        "INSERT INTO audit_log (at, actor_id, actor_name, action, details) VALUES (?, NULL, 'Systemet', 'system.cleanup', ?)",
+      )
+        .bind(
+          new Date().toISOString(),
+          `Rensade ${bookings.meta.changes} bokning(ar) och ${offers.meta.changes} utlåning(ar) som avslutades för mer än ${BOOKING_DAYS} dagar sedan`,
+        )
+        .run();
+    }
     await env.DB.batch([
       // Marginal på en timme mot databasens spärr, som vägrar ta bort poster yngre än 45 dagar.
       env.DB.prepare("DELETE FROM audit_log WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)").bind(

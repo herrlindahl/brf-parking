@@ -737,6 +737,7 @@ const LOG_CATEGORIES = [
   ['spot', 'Platser'],
   ['queue', 'Kö'],
   ['security', 'Säkerhet'],
+  ['system', 'Systemet'],
 ];
 const LOG_ACTIONS = {
   'auth.setup': 'Appen installerad',
@@ -765,6 +766,7 @@ const LOG_ACTIONS = {
   'queue.remove': 'Tog bort ur kön',
   'queue.assign': 'Tilldelade plats från kön',
   'security.denied': 'Nekad åtgärd',
+  'system.cleanup': 'Automatisk rensning',
 };
 const LOG_WARN = new Set(['auth.login_failed', 'auth.locked', 'security.denied']);
 let logFilter = { kat: '', q: '', limit: 100 };
